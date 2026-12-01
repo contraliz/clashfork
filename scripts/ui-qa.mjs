@@ -27,7 +27,12 @@ const screenshotDirectory = process.env.CLASHFORK_QA_SCREENSHOTS === '1'
 const url = new URL(process.env.CLASHFORK_QA_URL ?? 'http://127.0.0.1:1420/')
 url.searchParams.set('mock', '1')
 const packageVersion = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version
-const browser = await chromium.launch({ executablePath, headless: true })
+// Keep localhost QA off any system proxy or VPN capture on the host.
+const browser = await chromium.launch({
+  executablePath,
+  headless: true,
+  args: ['--no-proxy-server'],
+})
 try {
   const page = await browser.newPage({
     viewport: { width: 1280, height: 800 },
@@ -210,6 +215,17 @@ try {
   await preview.getByRole('button', { name: 'Back', exact: true }).click()
   await page.getByRole('dialog').getByRole('button', { name: 'Cancel', exact: true }).click()
 
+  await page.getByRole('button', { name: 'Import WireGuard file', exact: true }).click()
+  const wireguardPreview = page.getByRole('dialog', { name: 'Preview nodes' })
+  await wireguardPreview.waitFor()
+  await wireguardPreview.getByText('WireGuard fixture', { exact: true }).waitFor()
+  await wireguardPreview.getByText('WireGuard', { exact: true }).waitFor()
+  await wireguardPreview.getByText(/Clashfork manages DNS for WireGuard nodes/).waitFor()
+  await wireguardPreview.getByRole('button', { name: 'Add 1 node', exact: true }).click()
+  await page.getByText('Manual nodes', { exact: true }).first().waitFor()
+  const wireguardRow = page.locator('tr').filter({ hasText: 'WireGuard fixture' })
+  await wireguardRow.getByText('WireGuard', { exact: true }).waitFor()
+
   await open('Rulesets')
   await page.getByText('Everything else', { exact: true }).waitFor()
   const ruleDraftName = page.getByRole('textbox', { name: 'Ruleset name', exact: true })
@@ -222,6 +238,10 @@ try {
   assert.equal(await namedDestination.locator('option').nth(0).innerText(), 'Direct')
   assert.equal(await namedDestination.locator('option').nth(1).innerText(), 'Block')
   assert.ok(await namedDestination.locator('option[value="node:node_falemon_sg"]').count(), 'named rules list available local nodes')
+  assert.ok(
+    await namedDestination.locator('option').filter({ hasText: 'WireGuard fixture · WireGuard' }).count(),
+    'imported WireGuard nodes must be selectable as rule destinations',
+  )
   assert.equal(await expandRule.getAttribute('aria-expanded'), 'false')
   assert.equal(await firstRule.locator('.unified-rule-conditions').count(), 0, 'collapsed rule headers omit the condition summary')
   await namedDestination.selectOption('direct')
@@ -952,6 +972,18 @@ try {
   assert.equal(await advisoryPage.getByRole('status').filter({ hasText: 'Clashfork has not changed system routing' }).count(), 1)
   if (screenshotDirectory) await advisoryPage.screenshot({ path: join(screenshotDirectory, 'tunnel-advisory.png'), fullPage: true })
   console.log('Tunnel-conflict advisory fixture passed: actionable warning is visible and explicitly read-only.')
+
+  const recoveryPage = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' })
+  recoveryPage.setDefaultTimeout(25000)
+  const recoveryUrl = new URL(url.href)
+  recoveryUrl.searchParams.set('fixture', 'session-recovery')
+  await recoveryPage.goto(recoveryUrl.href, { waitUntil: 'domcontentloaded' })
+  await recoveryPage.getByRole('heading', { name: 'Dashboard', exact: true }).waitFor()
+  await recoveryPage.getByRole('status').filter({ hasText: 'A previous VPN session could not be verified because the TUN service is unavailable' }).waitFor()
+  assert.equal(await recoveryPage.getByRole('heading', { name: 'Connected', exact: true }).count(), 0, 'an unverified previous session must never render as Connected')
+  assert.equal(await recoveryPage.getByRole('switch', { name: 'VPN connection' }).getAttribute('aria-checked'), 'false', 'the VPN toggle must stay off until the session is verified')
+  if (screenshotDirectory) await recoveryPage.screenshot({ path: join(screenshotDirectory, 'session-recovery.png'), fullPage: true })
+  console.log('Session recovery fixture passed: an unverified previous session is not shown as Connected and the toggle stays off.')
   if (screenshotDirectory) console.log(screenshotDirectory)
 } finally {
   await browser.close()

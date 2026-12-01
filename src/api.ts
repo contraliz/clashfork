@@ -43,6 +43,7 @@ export const emptySnapshot = (): Snapshot => ({
     activeSummary: null,
     competingTunnel: false,
     pendingReconnectServices: [],
+    recoveryPending: false,
   },
 })
 
@@ -78,6 +79,8 @@ export const api = {
   cancelImport: (previewId: string) => call<void>('cancel_import', { previewId }),
   confirmImport: (previewId: string, title?: string) =>
     call<Snapshot>('confirm_import', { previewId, title: title || null }),
+  importWireguardFile: () =>
+    call<ImportPreview | null>('import_wireguard_file'),
   refreshService: (serviceId: string) =>
     call<Snapshot>('refresh_service', { serviceId }),
   testNode: (nodeId: string) => call<Snapshot>('test_node', { nodeId }),

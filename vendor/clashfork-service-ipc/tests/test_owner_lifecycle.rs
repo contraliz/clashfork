@@ -4,8 +4,8 @@ mod common;
 
 use anyhow::{Context as _, Result};
 use clashfork_service_ipc::{
-    IpcCommand, OwnerCredentials, OwnerSessionProof, RuntimeBundle, ServiceErrorCode, StartClashRequest,
-    StartClashResult, connect, get_status, start_clash, stop_clash,
+    AdoptClashRequest, IpcCommand, OwnerCredentials, OwnerSessionProof, RuntimeBundle, ServiceErrorCode,
+    StartClashRequest, StartClashResult, adopt_clash, connect, force_stop_clash, get_status, start_clash, stop_clash,
 };
 use common::{start_server, stop_server};
 use serde::Deserialize;
@@ -78,6 +78,87 @@ async fn restarting_an_owner_invalidates_the_previous_session() -> Result<()> {
     assert!(status.is_active);
     assert!(status.core_pid.is_some());
     assert_eq!(stop_clash(&credentials, &second_session).await?.code, 0);
+
+    stop_server(server).await
+}
+
+#[tokio::test]
+#[serial]
+async fn adopting_rebinds_the_running_core_without_restarting_it() -> Result<()> {
+    let server = start_server().await?;
+    let credentials = common::owner_credentials();
+    let (first, first_session) = start(&credentials, &"11".repeat(32)).await?;
+    let pid = get_status(&credentials)
+        .await?
+        .data
+        .context("status omitted data")?
+        .core_pid;
+
+    let token = "55".repeat(32);
+    let response = adopt_clash(
+        &credentials,
+        &AdoptClashRequest {
+            proposed_session_token: token.clone(),
+        },
+    )
+    .await?;
+    assert_eq!(response.code, 0, "{}", response.message);
+    let adopted = response.data.context("adopt omitted its result")?;
+    assert!(adopted.session.generation > first.session.generation);
+
+    let status = get_status(&credentials).await?.data.context("status omitted data")?;
+    assert!(status.is_active);
+    assert_eq!(status.core_pid, pid, "adoption must keep the same core process");
+    assert_eq!(status.active_generation, Some(adopted.session.generation));
+
+    assert_eq!(
+        stop_clash(&credentials, &first_session).await?.code,
+        ServiceErrorCode::StaleOwnerSession as u16
+    );
+    let revised = OwnerSessionProof {
+        generation: adopted.session.generation,
+        token,
+    };
+    assert_eq!(stop_clash(&credentials, &revised).await?.code, 0);
+
+    stop_server(server).await
+}
+
+#[tokio::test]
+#[serial]
+async fn force_stop_clears_the_session_without_its_previous_proof() -> Result<()> {
+    let server = start_server().await?;
+    let credentials = common::owner_credentials();
+    let (_, session) = start(&credentials, &"66".repeat(32)).await?;
+
+    assert!(
+        get_status(&credentials)
+            .await?
+            .data
+            .context("status omitted data")?
+            .is_active
+    );
+    let response = force_stop_clash(&credentials).await?;
+    assert_eq!(response.code, 0, "{}", response.message);
+
+    let status = get_status(&credentials).await?.data.context("status omitted data")?;
+    assert!(!status.is_active);
+    assert!(status.core_pid.is_none());
+    assert_eq!(
+        stop_clash(&credentials, &session).await?.code,
+        ServiceErrorCode::StaleOwnerSession as u16
+    );
+    assert_eq!(
+        adopt_clash(
+            &credentials,
+            &AdoptClashRequest {
+                proposed_session_token: "77".repeat(32),
+            },
+        )
+        .await?
+        .code,
+        ServiceErrorCode::NotActive as u16
+    );
 
     stop_server(server).await
 }

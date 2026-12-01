@@ -1372,6 +1372,18 @@ body.is-node-dragging {
   font-size: 11px;
 }
 
+.preview-notices {
+  margin: 0;
+  padding: 9px 11px 9px 26px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-deep);
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.preview-notices li + li { margin-top: 4px; }
+
 /* Rulesets */
 .rulesets-page { min-width: 0; }
 .rulesets-page > .page-header { flex-direction: row; align-items: center; gap: 10px; }

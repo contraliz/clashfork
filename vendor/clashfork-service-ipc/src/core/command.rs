@@ -19,6 +19,10 @@ pub enum IpcCommand {
     StartClash,
     #[strum(serialize = "/clash/stop")]
     StopClash,
+    #[strum(serialize = "/clash/adopt")]
+    AdoptClash,
+    #[strum(serialize = "/clash/force-stop")]
+    ForceStopClash,
     #[strum(serialize = "/clash/stage-runtime")]
     StageRuntime,
     #[strum(serialize = "/clash/runtime-file")]

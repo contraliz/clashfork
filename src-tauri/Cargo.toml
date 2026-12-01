@@ -1,6 +1,6 @@
 [package]
 name = "clashfork"
-version = "1.0.13"
+version = "1.0.14"
 description = "Clashfork desktop client"
 authors = ["Clashfork contributors"]
 license = "GPL-3.0-only"

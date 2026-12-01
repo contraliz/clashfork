@@ -88,7 +88,7 @@ fn query_regex() -> &'static Regex {
 fn assignment_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
-        Regex::new(r"(?i)\b(password|passwd|uuid|secret|token|authorization|credential|private-key|public-key|short-id)\b(\s*[:=]\s*)([^\s,;]+)")
+        Regex::new(r"(?i)\b(password|passwd|uuid|secret|token|authorization|credential|private[-_]?key|public[-_]?key|pre[-_]?shared[-_]?key|preshared[-_]?key|short[-_]?id)\b(\s*[:=]\s*)([^\s,;]+)")
             .expect("valid assignment redaction regex")
     })
 }
@@ -115,6 +115,21 @@ mod tests {
         assert!(!redacted.contains("hunter2"));
         assert!(!redacted.contains("1234"));
         assert!(redacted.contains("[redacted-url]"));
+    }
+
+    #[test]
+    fn redacts_wireguard_key_spellings() {
+        let raw = "private-key: fixturePrivate PrivateKey = fixtureCamel public_key=fixturePublic pre-shared-key: fixturePsk PresharedKey=fixtureCamelPsk";
+        let redacted = redact(raw);
+        for secret in [
+            "fixturePrivate",
+            "fixtureCamel",
+            "fixturePublic",
+            "fixturePsk",
+            "fixtureCamelPsk",
+        ] {
+            assert!(!redacted.contains(secret), "{secret} must be redacted");
+        }
     }
 
     #[test]

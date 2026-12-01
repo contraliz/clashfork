@@ -35,6 +35,13 @@ impl ServiceError {
         Self::new(ServiceErrorCode::NotActive, "owner is authenticated but is not active")
     }
 
+    pub(crate) fn core_not_running() -> Self {
+        Self::new(
+            ServiceErrorCode::CoreNotRunning,
+            "the active owner has no running core to adopt",
+        )
+    }
+
     pub(crate) fn owner_switch_failed(message: impl Into<String>) -> Self {
         Self::new(ServiceErrorCode::OwnerSwitchFailed, message)
     }

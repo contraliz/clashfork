@@ -6,7 +6,7 @@ use crate::{
         AppState, CoreStatus, CustomAppGroup, HistoryInput, HistoryReport, ImportPreview,
         LiveRates, LiveRoute, LiveSnapshot, Mode, NodeTestProgress, NodeTestSummary, NodeView,
         PendingImport, RouteClass, RuntimeView, SecretStore, ServiceView, Snapshot, SourceType,
-        StoredNodeLatency,
+        StoredNodeLatency, StoredSession,
     },
     paths::AppPaths,
     rules::{self, ControllerConfig, RuleAttribution, RuleAttributionMap, rule_match_key},
@@ -222,27 +222,36 @@ impl AppRuntime {
         }
         let engine = self.engine.lock();
         let active = engine.active.as_ref();
+        let recovery_pending = engine.unresolved_owner || engine.unresolved_session.is_some();
+        // Never claim the VPN is connected from a saved proof alone. An active core
+        // counts only after startup adoption/activation verified the controller and TUN.
+        let verified_active =
+            verified_vpn_active(active.is_some(), engine.status, recovery_pending);
+        let active_summary = if verified_active {
+            active.map(|active| active.summary.clone())
+        } else if active.is_some() {
+            Some("VPN session needs attention".to_owned())
+        } else if recovery_pending {
+            Some("Previous session needs attention".to_owned())
+        } else {
+            None
+        };
         Snapshot {
             state,
             runtime: RuntimeView {
-                vpn_active: (active.is_some()
-                    && matches!(engine.status, CoreStatus::On | CoreStatus::Error))
-                    || engine.unresolved_owner
-                    || engine.unresolved_session.is_some(),
+                vpn_active: verified_active,
                 core_status: engine.status,
                 service_available: engine.service_available,
                 service_message: engine.service_message.clone(),
                 last_error: engine.last_error.clone(),
-                active_summary: active.map(|active| active.summary.clone()).or_else(|| {
-                    (engine.unresolved_owner || engine.unresolved_session.is_some())
-                        .then(|| "Previous session needs attention".to_owned())
-                }),
+                active_summary,
                 competing_tunnel: engine.competing_tunnel,
                 pending_reconnect_services: engine
                     .pending_reconnect_services
                     .iter()
                     .cloned()
                     .collect(),
+                recovery_pending,
             },
         }
     }
@@ -251,7 +260,7 @@ impl AppRuntime {
         self.diagnostics.push(
             "app",
             "info",
-            "Clashfork started with the VPN disconnected.",
+            "Clashfork started; checking the service-owned VPN session.",
         );
         let paths = self.paths.clone();
         {
@@ -267,6 +276,7 @@ impl AppRuntime {
         let _ = paths;
         tauri::async_runtime::spawn(sampler_loop(self.clone()));
         tauri::async_runtime::spawn(startup_service_probe(self.clone()));
+        tauri::async_runtime::spawn(service_monitor_loop(self.clone()));
     }
 
     pub(crate) async fn probe_service(&self) {
@@ -296,6 +306,7 @@ impl AppRuntime {
             dns_port: pick_port()?,
         };
         let yaml = rules::build_standby_yaml(&controller_config)?;
+        let fingerprint = service_client::runtime_fingerprint(&yaml);
         let validation_started = Instant::now();
         self.validate_config(&yaml).await?;
         self.record_startup_stage(
@@ -305,12 +316,13 @@ impl AppRuntime {
         );
 
         let session_token = service_client::new_session_token();
-        {
-            let mut secrets = self.secrets.lock();
-            secrets.last_session = Some(service_client::stored_session(&session_token, 0));
-            store::save_secrets(&self.paths, &secrets)
-                .context("the warm-core stop proof could not be saved before service start")?;
-        }
+        self.save_session(
+            &session_token,
+            0,
+            &controller_config,
+            Some(fingerprint.clone()),
+        )
+        .context("the warm-core stop proof could not be saved before service start")?;
         let service_start_started = Instant::now();
         let (_, proof, _) = match service_client::start(
             &self.paths,
@@ -337,14 +349,12 @@ impl AppRuntime {
             ),
             controller_config,
         };
-        let save_result = {
-            let mut secrets = self.secrets.lock();
-            secrets.last_session = Some(service_client::stored_session(
-                &session_token,
-                proof.generation,
-            ));
-            store::save_secrets(&self.paths, &secrets)
-        };
+        let save_result = self.save_session(
+            &session_token,
+            proof.generation,
+            &core.controller_config,
+            Some(fingerprint.clone()),
+        );
         if let Err(error) = save_result {
             if service_client::stop(&self.paths, &proof).await.is_ok() {
                 let mut secrets = self.secrets.lock();
@@ -737,6 +747,7 @@ impl AppRuntime {
             self.record_startup_total(startup_started.elapsed(), false);
             return Err(error);
         }
+        let compiled_fingerprint = service_client::runtime_fingerprint(&compiled.yaml);
 
         if let Some(standby) = standby {
             match service_client::stage(&self.paths, compiled.yaml.clone(), &standby.core.session)
@@ -819,6 +830,7 @@ impl AppRuntime {
                     engine.pending_reconnect_services.clear();
                     let generation = engine.generation;
                     drop(engine);
+                    self.record_session_fingerprint(&compiled.yaml);
                     *self.live.lock() = LiveState {
                         active: true,
                         available: false,
@@ -859,11 +871,12 @@ impl AppRuntime {
             }
         }
         let session_token = service_client::new_session_token();
-        let pending_proof_save = {
-            let mut secrets = self.secrets.lock();
-            secrets.last_session = Some(service_client::stored_session(&session_token, 0));
-            store::save_secrets(&self.paths, &secrets)
-        };
+        let pending_proof_save = self.save_session(
+            &session_token,
+            0,
+            &controller_config,
+            Some(compiled_fingerprint.clone()),
+        );
         if let Err(error) = pending_proof_save {
             self.fail_start(&error);
             self.record_startup_total(startup_started.elapsed(), false);
@@ -903,14 +916,12 @@ impl AppRuntime {
         };
         let (result, proof, core_path) = started;
         let _ = (result, core_path);
-        let save_result = {
-            let mut secrets = self.secrets.lock();
-            secrets.last_session = Some(service_client::stored_session(
-                &session_token,
-                proof.generation,
-            ));
-            store::save_secrets(&self.paths, &secrets)
-        };
+        let save_result = self.save_session(
+            &session_token,
+            proof.generation,
+            &controller_config,
+            Some(compiled_fingerprint.clone()),
+        );
         if let Err(error) = save_result {
             if service_client::stop(&self.paths, &proof).await.is_ok() {
                 self.clear_saved_session();
@@ -1104,6 +1115,75 @@ impl AppRuntime {
         }
     }
 
+    fn save_session(
+        &self,
+        token: &str,
+        generation: u64,
+        controller: &ControllerConfig,
+        fingerprint: Option<String>,
+    ) -> Result<()> {
+        let mut secrets = self.secrets.lock();
+        secrets.last_session = Some(service_client::stored_session_for(
+            token,
+            generation,
+            controller,
+            fingerprint,
+        ));
+        store::save_secrets(&self.paths, &secrets)
+    }
+
+    /// Remembers the exact runtime now loaded into the core so a later adoption can
+    /// skip an unnecessary reload. A failed write only costs one extra reload.
+    fn record_session_fingerprint(&self, yaml: &str) {
+        let fingerprint = service_client::runtime_fingerprint(yaml);
+        let mut secrets = self.secrets.lock();
+        let Some(session) = secrets.last_session.as_mut() else {
+            return;
+        };
+        if session.runtime_fingerprint.as_deref() == Some(fingerprint.as_str()) {
+            return;
+        }
+        session.runtime_fingerprint = Some(fingerprint);
+        if let Err(error) = store::save_secrets(&self.paths, &secrets) {
+            self.diagnostics.push(
+                "app",
+                "warn",
+                format!("Could not record the loaded runtime fingerprint: {error}"),
+            );
+        }
+    }
+
+    /// Owner-scoped cleanup for a session whose stop proof is missing or stale.
+    /// Returns `Ok(false)` when the service does not support the operation, so the
+    /// caller can fall back to the legacy proof-based stop path.
+    async fn force_clear_unresolved_session(&self) -> Result<bool> {
+        if service_client::force_stop(&self.paths).await.is_err() {
+            return Ok(false);
+        }
+        if !can_retain_warm_core(true, wait_for_tun_routes_disabled().await) {
+            bail!(
+                "The previous core stopped, but Windows did not confirm that its TUN routes were released."
+            );
+        }
+        self.clear_saved_session();
+        {
+            let mut engine = self.engine.lock();
+            engine.active = None;
+            engine.standby = None;
+            engine.unresolved_owner = false;
+            engine.unresolved_session = None;
+            engine.status = CoreStatus::Off;
+            engine.last_error = None;
+        }
+        *self.live.lock() = LiveState::default();
+        self.diagnostics.push(
+            "app",
+            "info",
+            "Stopped the previous service-owned core and cleared its session.",
+        );
+        Ok(true)
+    }
+
     async fn reconcile_uncertain_start(&self) {
         let mut secrets = self.secrets.lock().clone();
         match service_client::already_owned_session(&self.paths, &mut secrets).await {
@@ -1164,6 +1244,508 @@ impl AppRuntime {
         }
     }
 
+    /// Adopts and verifies the service-owned core or replaces it when that is unsafe.
+    /// The caller must hold `apply_gate` and have confirmed the service is available.
+    async fn reconcile_previous_session(
+        self: &Arc<Self>,
+        protocol_info: clashfork_service_ipc::ProtocolInfo,
+    ) {
+        let status = match service_client::status(&self.paths).await {
+            Ok(status) => status,
+            Err(error) => {
+                self.mark_recovery_pending(format!(
+                    "The previous VPN session could not be inspected: {error}"
+                ));
+                return;
+            }
+        };
+        let stored = self.secrets.lock().last_session.clone();
+        {
+            let mut engine = self.engine.lock();
+            engine.status = CoreStatus::Starting;
+            engine.last_error = None;
+            engine.unresolved_owner = status.is_active || stored.is_some();
+            engine.unresolved_session =
+                stored
+                    .as_ref()
+                    .map(|stored| clashfork_service_ipc::OwnerSessionProof {
+                        generation: stored.generation,
+                        token: stored.token.clone(),
+                    });
+        }
+
+        if !status.is_active {
+            self.finish_inactive_service_session(&protocol_info).await;
+            return;
+        }
+
+        if protocol_info.supports_session_adoption() {
+            match self.adopt_previous_core(&status).await {
+                Ok(kind) => {
+                    let message = match kind {
+                        AdoptedCoreKind::Active => {
+                            "Adopted the running core and renewed its session lease; TUN and controller state verified."
+                        }
+                        AdoptedCoreKind::Standby => {
+                            "Adopted the running core and renewed its session lease; TUN remains disabled."
+                        }
+                    };
+                    {
+                        let mut engine = self.engine.lock();
+                        engine.unresolved_owner = false;
+                        engine.unresolved_session = None;
+                        engine.last_error = None;
+                    }
+                    self.diagnostics.push("app", "info", message);
+                    self.refresh_tunnel_advisory();
+                    return;
+                }
+                Err(error) => {
+                    self.diagnostics.push(
+                        "app",
+                        "warn",
+                        format!(
+                            "The previous VPN session could not be adopted; replacing it: {error}"
+                        ),
+                    );
+                }
+            }
+            match self.replace_previous_session(protocol_info).await {
+                Ok(()) => {
+                    self.diagnostics.push(
+                        "app",
+                        "info",
+                        "Replaced the previous VPN session with a fresh warm core; TUN routes were released first.",
+                    );
+                }
+                Err(error) => {
+                    self.mark_recovery_pending(format!(
+                        "The previous VPN session could not be replaced safely: {error}"
+                    ));
+                }
+            }
+        } else {
+            // Older services cannot re-lease the running core. Keep the previous
+            // stop-and-restart recovery path as the compatibility fallback.
+            let mut secrets = self.secrets.lock().clone();
+            match service_client::already_owned_session(&self.paths, &mut secrets).await {
+                Ok(None) => {
+                    if let Err(error) = store::save_secrets(&self.paths, &secrets) {
+                        self.mark_recovery_pending(format!(
+                            "The previous VPN session was stopped, but its saved proof could not be cleared: {error}"
+                        ));
+                        return;
+                    }
+                    *self.secrets.lock() = secrets;
+                    if !can_retain_warm_core(true, wait_for_tun_routes_disabled().await) {
+                        self.mark_recovery_pending(
+                            "The previous session stopped, but Windows did not confirm its TUN routes were released."
+                                .to_owned(),
+                        );
+                        return;
+                    }
+                    {
+                        let mut engine = self.engine.lock();
+                        engine.active = None;
+                        engine.standby = None;
+                        engine.unresolved_owner = false;
+                        engine.unresolved_session = None;
+                        engine.status = CoreStatus::Off;
+                        engine.last_error = None;
+                    }
+                    *self.live.lock() = LiveState::default();
+                    if let Err(error) = self.prime_standby(protocol_info).await {
+                        self.diagnostics.push(
+                            "service",
+                            "warn",
+                            format!("Warm core priming was skipped: {error}"),
+                        );
+                    }
+                }
+                Ok(Some(message)) => self.mark_recovery_pending(message),
+                Err(error) => self.mark_recovery_pending(format!(
+                    "Previous session cleanup could not run: {error}"
+                )),
+            }
+        }
+    }
+
+    async fn finish_inactive_service_session(
+        self: &Arc<Self>,
+        protocol_info: &clashfork_service_ipc::ProtocolInfo,
+    ) {
+        let stored_present = self.secrets.lock().last_session.is_some();
+        let had_session = {
+            let engine = self.engine.lock();
+            engine.active.is_some()
+                || engine.standby.is_some()
+                || engine.unresolved_owner
+                || engine.unresolved_session.is_some()
+                || stored_present
+        };
+        if had_session {
+            let routes_absent = wait_for_tun_routes_disabled().await;
+            if !can_retain_warm_core(true, routes_absent) {
+                // The service says no owner is active, yet ClashforkTUN may still own a
+                // route. Stop any orphaned same-owner core before starting another one.
+                if let Err(error) = service_client::force_stop(&self.paths).await {
+                    self.mark_recovery_pending(format!(
+                        "The previous TUN routes were not released and cleanup failed: {error}"
+                    ));
+                    return;
+                }
+                if !can_retain_warm_core(true, wait_for_tun_routes_disabled().await) {
+                    self.mark_recovery_pending(
+                        "The previous core stopped, but Windows still reports ClashforkTUN routes. Reconnect was not attempted."
+                            .to_owned(),
+                    );
+                    return;
+                }
+            }
+        }
+        self.clear_saved_session();
+        self.paths.cleanup_runtime();
+        {
+            let mut engine = self.engine.lock();
+            engine.active = None;
+            engine.standby = None;
+            engine.unresolved_owner = false;
+            engine.unresolved_session = None;
+            engine.status = CoreStatus::Off;
+            engine.last_error = None;
+        }
+        *self.live.lock() = LiveState::default();
+        let protocol_info = protocol_info.clone();
+        if let Err(error) = self.prime_standby(protocol_info).await {
+            self.diagnostics.push(
+                "service",
+                "warn",
+                format!("Warm core priming was skipped: {error}"),
+            );
+        }
+        self.refresh_tunnel_advisory();
+    }
+
+    async fn adopt_previous_core(
+        &self,
+        status: &clashfork_service_ipc::ServiceStatusSnapshot,
+    ) -> Result<AdoptedCoreKind> {
+        if status.core_pid.is_none() {
+            bail!("The service reported no running core to adopt");
+        }
+        let stored = self
+            .secrets
+            .lock()
+            .last_session
+            .clone()
+            .context("The previous session has no protected controller record")?;
+        let controller_config = service_client::stored_controller(&stored)
+            .context("The previous session has no protected controller record")?;
+        let session_token = service_client::new_session_token();
+        let proof = service_client::adopt(&self.paths, &session_token).await?;
+        self.save_session(
+            &session_token,
+            proof.generation,
+            &controller_config,
+            stored.runtime_fingerprint.clone(),
+        )
+        .context("the renewed session proof could not be saved")?;
+        let controller = CoreController::new(
+            controller_config.port,
+            controller_config.secret.clone(),
+            self.http.clone(),
+        );
+        let initial = controller_status_with_timeout(&controller, Duration::from_secs(6)).await?;
+        match adopted_core_kind(initial.tun_enabled) {
+            Some(AdoptedCoreKind::Active) => {
+                self.adopt_active_core(controller, controller_config, stored, proof)
+                    .await
+            }
+            Some(AdoptedCoreKind::Standby) => {
+                self.adopt_standby_core(controller, controller_config, stored, proof)
+                    .await
+            }
+            None => bail!("Mihomo did not report a usable TUN state for the previous session"),
+        }
+    }
+
+    async fn adopt_active_core(
+        &self,
+        controller: CoreController,
+        controller_config: ControllerConfig,
+        stored: StoredSession,
+        proof: clashfork_service_ipc::OwnerSessionProof,
+    ) -> Result<AdoptedCoreKind> {
+        let (state, secrets) = (self.state.lock().clone(), self.secrets.lock().clone());
+        rules::selection_is_valid(&state, &state.selection)?;
+        let compiled = rules::build_runtime_yaml(
+            &state,
+            &secrets,
+            &state.selection,
+            &controller_config,
+            true,
+        )?;
+        self.validate_config(&compiled.yaml).await?;
+        let expected_mode = match state.selection.mode {
+            Mode::Rule => "rule",
+            Mode::Global => "global",
+        };
+        let fingerprint = service_client::runtime_fingerprint(&compiled.yaml);
+        let mut reloaded = false;
+        if runtime_needs_reload(stored.runtime_fingerprint.as_deref(), &fingerprint) {
+            match service_client::stage(&self.paths, compiled.yaml.clone(), &proof).await? {
+                service_client::Staged::Ready(config_path) => {
+                    controller.reload(&config_path).await?;
+                    reloaded = true;
+                }
+                service_client::Staged::Restart => {
+                    bail!("The service requires a core restart to apply the current runtime")
+                }
+            }
+        }
+        service_client::wait_ready_config(&controller, expected_mode, true).await?;
+        let routes_ready = wait_for_tun_routes_ready(&controller, expected_mode).await?;
+        if !routes_ready {
+            self.diagnostics.push(
+                "app",
+                "warn",
+                "Mihomo reports TUN enabled, but Windows route ownership could not be queried; adoption is controller-verified only.",
+            );
+        }
+        if reloaded && let Err(error) = controller.close_connections().await {
+            self.diagnostics.push(
+                "app",
+                "warn",
+                format!("Could not close previous flows after adopting the core: {error}"),
+            );
+        }
+        self.record_session_fingerprint(&compiled.yaml);
+        let summary =
+            rules::active_summary(&state, &state.selection).unwrap_or_else(|_| "Connected".into());
+        let active = ActiveCore {
+            core: CoreSession {
+                session: proof,
+                controller,
+                controller_config,
+            },
+            yaml: compiled.yaml,
+            summary,
+            mode: state.selection.mode,
+            node_routes: compiled.node_routes,
+            node_fingerprints: compiled.node_fingerprints,
+            rule_attributions: compiled.rule_attributions,
+        };
+        let _sample_guard = self.sample_gate.write().await;
+        let mut engine = self.engine.lock();
+        engine.standby = None;
+        engine.active = Some(active);
+        engine.status = CoreStatus::On;
+        engine.last_error = None;
+        engine.unresolved_owner = false;
+        engine.unresolved_session = None;
+        engine.generation = self.generation.fetch_add(1, Ordering::SeqCst);
+        engine.pending_reconnect_services.clear();
+        let generation = engine.generation;
+        drop(engine);
+        *self.live.lock() = LiveState {
+            active: true,
+            available: false,
+            generation,
+            ..LiveState::default()
+        };
+        Ok(AdoptedCoreKind::Active)
+    }
+
+    async fn adopt_standby_core(
+        &self,
+        controller: CoreController,
+        controller_config: ControllerConfig,
+        stored: StoredSession,
+        proof: clashfork_service_ipc::OwnerSessionProof,
+    ) -> Result<AdoptedCoreKind> {
+        let yaml = rules::build_standby_yaml(&controller_config)?;
+        let fingerprint = service_client::runtime_fingerprint(&yaml);
+        if runtime_needs_reload(stored.runtime_fingerprint.as_deref(), &fingerprint) {
+            self.validate_config(&yaml).await?;
+            match service_client::stage(&self.paths, yaml.clone(), &proof).await? {
+                service_client::Staged::Ready(config_path) => {
+                    controller.reload(&config_path).await?;
+                }
+                service_client::Staged::Restart => {
+                    bail!("The service requires a core restart to restore the inert runtime")
+                }
+            }
+        }
+        service_client::wait_ready_config(&controller, "rule", false).await?;
+        if !can_retain_warm_core(true, wait_for_tun_routes_disabled().await) {
+            bail!("Windows did not confirm that the adopted core left TUN routes released");
+        }
+        self.record_session_fingerprint(&yaml);
+        let core = CoreSession {
+            session: proof,
+            controller,
+            controller_config,
+        };
+        let _sample_guard = self.sample_gate.write().await;
+        {
+            let mut engine = self.engine.lock();
+            engine.active = None;
+            engine.standby = Some(StandbyCore { core, yaml });
+            engine.status = CoreStatus::Off;
+            engine.last_error = None;
+            engine.unresolved_owner = false;
+            engine.unresolved_session = None;
+            engine.generation = self.generation.fetch_add(1, Ordering::SeqCst);
+            engine.pending_reconnect_services.clear();
+        }
+        *self.live.lock() = LiveState::default();
+        Ok(AdoptedCoreKind::Standby)
+    }
+
+    async fn replace_previous_session(
+        &self,
+        protocol_info: clashfork_service_ipc::ProtocolInfo,
+    ) -> Result<()> {
+        service_client::force_stop(&self.paths)
+            .await
+            .context("the service could not stop the previous core")?;
+        {
+            let mut engine = self.engine.lock();
+            engine.active = None;
+            engine.standby = None;
+            engine.status = CoreStatus::Starting;
+            engine.last_error = None;
+            engine.unresolved_owner = false;
+            engine.unresolved_session = None;
+        }
+        *self.live.lock() = LiveState::default();
+        self.clear_saved_session();
+        if !can_retain_warm_core(true, wait_for_tun_routes_disabled().await) {
+            bail!("Windows did not confirm that the previous TUN routes were released");
+        }
+        self.diagnostics.push(
+            "app",
+            "info",
+            "Previous service-owned core stopped; TUN routes are released.",
+        );
+        self.prime_standby(protocol_info).await?;
+        self.refresh_tunnel_advisory();
+        Ok(())
+    }
+
+    fn mark_recovery_pending(&self, message: String) {
+        let mut engine = self.engine.lock();
+        engine.status = CoreStatus::Error;
+        engine.last_error = Some(message.clone());
+        engine.unresolved_owner = true;
+        drop(engine);
+        self.diagnostics.push("service", "warn", message);
+    }
+
+    fn apply_service_probe(&self, probe: &service_client::ServiceProbe) -> bool {
+        let mut engine = self.engine.lock();
+        let changed =
+            engine.service_available != probe.available || engine.service_message != probe.message;
+        engine.service_available = probe.available;
+        engine.service_message = probe.message.clone();
+        changed
+    }
+
+    fn mark_service_unavailable(&self, probe: &service_client::ServiceProbe) {
+        let stored = self.secrets.lock().last_session.clone();
+        let mut engine = self.engine.lock();
+        if engine.active.is_none()
+            && engine.standby.is_none()
+            && stored.is_none()
+            && !engine.unresolved_owner
+            && engine.unresolved_session.is_none()
+        {
+            engine.status = CoreStatus::Off;
+            engine.last_error = None;
+            return;
+        }
+        let message = probe
+            .message
+            .clone()
+            .unwrap_or_else(|| service_client::SERVICE_UNAVAILABLE.to_owned());
+        engine.status = CoreStatus::Error;
+        engine.last_error = Some(format!(
+            "A previous VPN session may still be active, but the service could not be checked: {message}"
+        ));
+        engine.unresolved_owner = true;
+        engine.unresolved_session =
+            stored.map(|session| clashfork_service_ipc::OwnerSessionProof {
+                generation: session.generation,
+                token: session.token,
+            });
+    }
+
+    fn needs_reconciliation(&self) -> bool {
+        let stored_present = self.secrets.lock().last_session.is_some();
+        let engine = self.engine.lock();
+        engine.unresolved_owner
+            || engine.unresolved_session.is_some()
+            || (stored_present && engine.active.is_none() && engine.standby.is_none())
+    }
+
+    fn has_verified_active_session(&self) -> bool {
+        let engine = self.engine.lock();
+        engine.active.is_some() && engine.status == CoreStatus::On
+    }
+
+    fn active_session_token(&self) -> Option<String> {
+        self.engine
+            .lock()
+            .active
+            .as_ref()
+            .map(|active| active.core.session.token.clone())
+    }
+
+    /// Rechecks the controller-reported mode and TUN state for a connected core.
+    /// `None` means there is no connected core to check.
+    async fn active_session_health(&self) -> Option<bool> {
+        let (active, status) = {
+            let engine = self.engine.lock();
+            (engine.active.clone(), engine.status)
+        };
+        let active = active?;
+        if status != CoreStatus::On {
+            return None;
+        }
+        let expected_mode = match active.mode {
+            Mode::Rule => "rule",
+            Mode::Global => "global",
+        };
+        let status = tokio::time::timeout(
+            Duration::from_secs(3),
+            active.core.controller.config_status(),
+        )
+        .await;
+        Some(matches!(
+            status,
+            Ok(Ok(status))
+                if status.tun_enabled == Some(true)
+                    && status.mode.eq_ignore_ascii_case(expected_mode)
+        ))
+    }
+
+    fn mark_active_session_unverified(&self, message: String) {
+        let stored = self.secrets.lock().last_session.clone();
+        let mut engine = self.engine.lock();
+        if engine.active.is_none() {
+            return;
+        }
+        engine.status = CoreStatus::Error;
+        engine.last_error = Some(message.clone());
+        engine.unresolved_owner = true;
+        engine.unresolved_session = stored.map(|stored| clashfork_service_ipc::OwnerSessionProof {
+            generation: stored.generation,
+            token: stored.token,
+        });
+        drop(engine);
+        self.diagnostics.push("app", "warn", message);
+    }
+
     async fn recover_warm_activation_failure(
         &self,
         standby: &StandbyCore,
@@ -1188,6 +1770,7 @@ impl AppRuntime {
         }
         .await;
         if restored.is_ok() {
+            self.record_session_fingerprint(&standby.yaml);
             let mut engine = self.engine.lock();
             engine.active = None;
             engine.standby = Some(standby.clone());
@@ -1231,6 +1814,16 @@ impl AppRuntime {
                 let engine = self.engine.lock();
                 (engine.unresolved_session.clone(), engine.unresolved_owner)
             };
+            if session.is_some() || unresolved_owner {
+                match self.force_clear_unresolved_session().await {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.mark_recovery_pending(error.to_string());
+                        bail!("{error}");
+                    }
+                }
+            }
             if session.is_some() {
                 let mut secrets = self.secrets.lock().clone();
                 match service_client::already_owned_session(&self.paths, &mut secrets).await {
@@ -1315,6 +1908,7 @@ impl AppRuntime {
                     format!("Could not close all flows before standby: {error}"),
                 );
             }
+            self.record_session_fingerprint(&standby_yaml);
             {
                 let mut engine = self.engine.lock();
                 engine.active = None;
@@ -1402,33 +1996,38 @@ impl AppRuntime {
                         "warn",
                         format!("Owned core cleanup at exit failed: {error}"),
                     );
-                    false
+                    // The saved proof may be stale even though the core is still ours.
+                    service_client::force_stop(&self.paths).await.is_ok()
                 }
             }
         } else if unresolved_session.is_some() || unresolved_owner {
-            let mut secrets = self.secrets.lock().clone();
-            match service_client::already_owned_session(&self.paths, &mut secrets).await {
-                Ok(None) => {
-                    if let Err(error) = store::save_secrets(&self.paths, &secrets) {
+            if service_client::force_stop(&self.paths).await.is_ok() {
+                true
+            } else {
+                let mut secrets = self.secrets.lock().clone();
+                match service_client::already_owned_session(&self.paths, &mut secrets).await {
+                    Ok(None) => {
+                        if let Err(error) = store::save_secrets(&self.paths, &secrets) {
+                            self.diagnostics.push(
+                                "app",
+                                "warn",
+                                format!("Could not clear the recovered stop proof: {error}"),
+                            );
+                            false
+                        } else {
+                            *self.secrets.lock() = secrets;
+                            true
+                        }
+                    }
+                    Ok(Some(_)) => false,
+                    Err(error) => {
                         self.diagnostics.push(
                             "app",
                             "warn",
-                            format!("Could not clear the recovered stop proof: {error}"),
+                            format!("Previous VPN session cleanup at exit failed: {error}"),
                         );
                         false
-                    } else {
-                        *self.secrets.lock() = secrets;
-                        true
                     }
-                }
-                Ok(Some(_)) => false,
-                Err(error) => {
-                    self.diagnostics.push(
-                        "app",
-                        "warn",
-                        format!("Previous VPN session cleanup at exit failed: {error}"),
-                    );
-                    false
                 }
             }
         } else {
@@ -1534,6 +2133,7 @@ impl AppRuntime {
                 format!("Could not close all existing flows after routing switch: {error}"),
             );
         }
+        self.record_session_fingerprint(&compiled.yaml);
         let summary = rules::active_summary(candidate, &candidate.selection)?;
         let rule_attributions = compiled.rule_attributions.clone();
         let generation = {
@@ -1580,6 +2180,7 @@ impl AppRuntime {
                 .await
                 .is_ok()
         {
+            self.record_session_fingerprint(&active.yaml);
             self.diagnostics.push(
                 "app",
                 "warn",
@@ -1968,22 +2569,48 @@ impl AppRuntime {
 
     pub async fn preview_import(self: &Arc<Self>, input: String) -> Result<ImportPreview> {
         let source = crate::subscription::fetch_source(&self.subscription_http, &input).await?;
-        let id = rules::generate_id("preview");
         let source_type = crate::subscription::source_type_for_input(&input)?;
+        let source_url = (source_type == SourceType::Subscription).then_some(input);
+        Ok(self.stage_import(
+            source,
+            source_type,
+            source_url,
+            (source_type == SourceType::Link).then(|| "Manual nodes".to_owned()),
+        ))
+    }
+
+    pub fn preview_wireguard_file(
+        self: &Arc<Self>,
+        contents: String,
+        display_name: String,
+    ) -> Result<ImportPreview> {
+        let source = crate::subscription::parse_wireguard_conf(&contents, &display_name)?;
+        Ok(self.stage_import(
+            source,
+            SourceType::Manual,
+            None,
+            Some("Manual nodes".to_owned()),
+        ))
+    }
+
+    fn stage_import(
+        &self,
+        source: crate::subscription::ParsedSource,
+        source_type: SourceType,
+        source_url: Option<String>,
+        title: Option<String>,
+    ) -> ImportPreview {
+        let id = rules::generate_id("preview");
         let mut preview = source.preview(id.clone(), source_type);
-        if source_type == SourceType::Link {
-            preview.title = "Manual nodes".to_owned();
+        if let Some(title) = title {
+            preview.title = title;
         }
         preview.nodes.truncate(500);
         let pending = PendingImport {
             id: id.clone(),
             title: preview.title.clone(),
             source_type,
-            source_url: if source_type == SourceType::Subscription {
-                Some(input)
-            } else {
-                None
-            },
+            source_url,
             source_host: preview.source_host.clone(),
             nodes: source.nodes,
             unsupported_count: source.unsupported_count,
@@ -1991,7 +2618,7 @@ impl AppRuntime {
             allowance: source.allowance,
         };
         self.previews.lock().insert(id, pending);
-        Ok(preview)
+        preview
     }
 
     pub fn cancel_import(&self, preview_id: &str) {
@@ -2017,7 +2644,7 @@ impl AppRuntime {
             sanitize_service_title(&pending.title)?
         };
         let service_id;
-        if pending.source_type == SourceType::Link {
+        if import_target_is_manual(pending.source_type) {
             let manual_id = candidate
                 .services
                 .iter()
@@ -2405,96 +3032,83 @@ impl AppRuntime {
 
 async fn startup_service_probe(runtime: Arc<AppRuntime>) {
     let _gate = runtime.apply_gate.lock().await;
-    runtime.refresh_tunnel_advisory();
     let probe = service_client::probe().await;
-    {
-        let mut engine = runtime.engine.lock();
-        engine.service_available = probe.available;
-        engine.service_message = probe.message.clone();
-    }
-    let mut prime = false;
+    runtime.apply_service_probe(&probe);
     if probe.available {
-        let mut secrets = runtime.secrets.lock().clone();
-        match service_client::already_owned_session(&runtime.paths, &mut secrets).await {
-            Ok(Some(message)) => {
-                if let Err(error) = store::save_secrets(&runtime.paths, &secrets) {
-                    runtime.diagnostics.push(
-                        "app",
-                        "warn",
-                        format!("Could not update the previous session proof: {error}"),
-                    );
-                } else {
-                    *runtime.secrets.lock() = secrets.clone();
-                }
-                let stored = secrets.last_session.clone();
-                let mut engine = runtime.engine.lock();
-                engine.status = CoreStatus::Error;
-                engine.last_error = Some(message.clone());
-                engine.unresolved_owner = true;
-                engine.unresolved_session =
-                    stored.map(|session| clashfork_service_ipc::OwnerSessionProof {
-                        generation: session.generation,
-                        token: session.token,
-                    });
-                drop(engine);
-                runtime.diagnostics.push("service", "error", message);
-            }
-            Ok(None) => {
-                if let Err(error) = store::save_secrets(&runtime.paths, &secrets) {
-                    runtime.diagnostics.push(
-                        "app",
-                        "warn",
-                        format!("Could not clear the stale VPN session: {error}"),
-                    );
-                } else {
-                    *runtime.secrets.lock() = secrets;
-                    prime = true;
-                }
-            }
-            Err(error) => {
-                let message = format!("Previous session cleanup could not run: {error}");
-                let stored = secrets.last_session.clone();
-                let mut engine = runtime.engine.lock();
-                engine.status = CoreStatus::Error;
-                engine.last_error = Some(message.clone());
-                engine.unresolved_owner = stored.is_some();
-                engine.unresolved_session =
-                    stored.map(|session| clashfork_service_ipc::OwnerSessionProof {
-                        generation: session.generation,
-                        token: session.token,
-                    });
-                drop(engine);
-                runtime.diagnostics.push("service", "warn", message);
-            }
+        if let Some(protocol_info) = probe.protocol_info.clone() {
+            runtime.reconcile_previous_session(protocol_info).await;
+        } else {
+            runtime.mark_recovery_pending(service_client::SERVICE_NEEDS_REPAIR.to_owned());
         }
-    } else if let Some(stored) = runtime.secrets.lock().last_session.clone() {
-        let message = probe
-            .message
-            .clone()
-            .unwrap_or_else(|| service_client::SERVICE_UNAVAILABLE.to_owned());
-        let mut engine = runtime.engine.lock();
-        engine.status = CoreStatus::Error;
-        engine.last_error = Some(format!(
-            "A previous VPN session may still be active, but the service could not be checked: {message}"
-        ));
-        engine.unresolved_owner = true;
-        engine.unresolved_session = Some(clashfork_service_ipc::OwnerSessionProof {
-            generation: stored.generation,
-            token: stored.token,
-        });
+    } else {
+        runtime.mark_service_unavailable(&probe);
     }
-    if prime
-        && let Some(protocol_info) = probe.protocol_info
-        && let Err(error) = runtime.prime_standby(protocol_info).await
-    {
-        runtime.diagnostics.push(
-            "service",
-            "warn",
-            format!("Warm core priming was skipped: {error}"),
-        );
-    }
+    runtime.refresh_tunnel_advisory();
     runtime.emit_snapshot();
     crate::tray::refresh(&runtime).ok();
+}
+
+async fn service_monitor_loop(runtime: Arc<AppRuntime>) {
+    let mut health_failures = 0u32;
+    let mut watched_session = None;
+    loop {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        if runtime.quit_requested.load(Ordering::SeqCst) {
+            break;
+        }
+        let current_session = runtime.active_session_token();
+        if current_session != watched_session {
+            watched_session = current_session;
+            health_failures = 0;
+        }
+        let probe = service_client::probe().await;
+        let changed = runtime.apply_service_probe(&probe);
+        if runtime.has_verified_active_session()
+            || (probe.available && runtime.needs_reconciliation())
+        {
+            let _gate = runtime.apply_gate.lock().await;
+            if runtime.quit_requested.load(Ordering::SeqCst) {
+                break;
+            }
+            let mut state_changed = changed;
+            if runtime.has_verified_active_session() {
+                match runtime.active_session_health().await {
+                    Some(true) => health_failures = 0,
+                    Some(false) => {
+                        health_failures += 1;
+                        if health_failures >= 3 {
+                            runtime.mark_active_session_unverified(
+                                "The active VPN core stopped confirming its mode and TUN state. Clashfork is no longer reporting Connected."
+                                    .to_owned(),
+                            );
+                            health_failures = 0;
+                            state_changed = true;
+                        }
+                    }
+                    None => health_failures = 0,
+                }
+            } else {
+                health_failures = 0;
+            }
+            if probe.available
+                && runtime.needs_reconciliation()
+                && let Some(protocol_info) = probe.protocol_info.clone()
+            {
+                runtime.reconcile_previous_session(protocol_info).await;
+                runtime.refresh_tunnel_advisory();
+                health_failures = 0;
+                state_changed = true;
+            }
+            if state_changed {
+                runtime.emit_snapshot();
+                crate::tray::refresh(&runtime).ok();
+            }
+            continue;
+        }
+        if changed {
+            runtime.emit_snapshot();
+        }
+    }
 }
 
 fn recompute_counts(state: &mut AppState) {
@@ -2553,6 +3167,10 @@ fn active_node_references(state: &AppState) -> HashSet<String> {
         }
     }
     ids
+}
+
+fn import_target_is_manual(source_type: SourceType) -> bool {
+    matches!(source_type, SourceType::Link | SourceType::Manual)
 }
 
 fn referenced_node_ids(state: &AppState) -> HashSet<String> {
@@ -2804,6 +3422,47 @@ mod tests {
         assert!(state.services[0].stale);
         assert!(message.is_none());
         assert!(state.services[0].last_error.is_none());
+    }
+
+    #[test]
+    fn wireguard_file_imports_target_the_manual_service_not_a_refreshable_subscription() {
+        assert!(import_target_is_manual(SourceType::Manual));
+        assert!(import_target_is_manual(SourceType::Link));
+        assert!(!import_target_is_manual(SourceType::Subscription));
+    }
+
+    #[test]
+    fn failed_wireguard_refresh_keeps_cached_nodes_and_credentials() {
+        use base64::Engine as _;
+        let private = base64::engine::general_purpose::STANDARD.encode([1u8; 32]);
+        let public = base64::engine::general_purpose::STANDARD.encode([2u8; 32]);
+        let conf = format!(
+            "[Interface]\nPrivateKey = {private}\nAddress = 10.8.0.2\n\n[Peer]\nPublicKey = {public}\nAllowedIPs = 10.0.0.0/8\nEndpoint = 198.51.100.7:51820\n"
+        );
+        let source = crate::subscription::parse_wireguard_conf(&conf, "WireGuard").unwrap();
+        let node = source.nodes.into_iter().next().unwrap();
+        let id = crate::subscription::stable_node_id("svc", &node.source_id);
+        let mut state = AppState::default();
+        state.services.push(service_view("svc"));
+        state
+            .nodes
+            .push(public_node(&id, &node.display_name, &node.protocol));
+        let mut secrets = crate::models::SecretStore::default();
+        secrets.nodes.insert(id.clone(), node.proxy.clone());
+        let public_before = serde_json::to_value(&state.nodes).unwrap();
+        let secret_before = secrets.nodes.get(&id).cloned().unwrap();
+
+        let message = mark_refresh_failed(
+            &mut state,
+            "svc",
+            &anyhow::anyhow!("the subscription request timed out"),
+        );
+
+        assert!(message.is_none());
+        assert!(state.services[0].stale);
+        assert_eq!(serde_json::to_value(&state.nodes).unwrap(), public_before);
+        assert_eq!(secrets.nodes.get(&id), Some(&secret_before));
+        assert_eq!(state.nodes[0].protocol, "WireGuard");
     }
 
     #[test]
@@ -3121,6 +3780,54 @@ fn random_hex(bytes: usize) -> String {
 const TUN_ROUTE_READY_TIMEOUT: Duration = Duration::from_secs(6);
 const TUN_ROUTE_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 const TUN_ROUTE_SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdoptedCoreKind {
+    Active,
+    Standby,
+}
+
+fn adopted_core_kind(tun_enabled: Option<bool>) -> Option<AdoptedCoreKind> {
+    match tun_enabled {
+        Some(true) => Some(AdoptedCoreKind::Active),
+        Some(false) => Some(AdoptedCoreKind::Standby),
+        None => None,
+    }
+}
+
+fn runtime_needs_reload(stored_fingerprint: Option<&str>, current_fingerprint: &str) -> bool {
+    stored_fingerprint != Some(current_fingerprint)
+}
+
+async fn controller_status_with_timeout(
+    controller: &CoreController,
+    timeout: Duration,
+) -> Result<crate::controller::ConfigStatus> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("Mihomo controller did not become reachable for the previous session");
+        }
+        if let Ok(Ok(status)) = tokio::time::timeout(
+            remaining.min(Duration::from_millis(750)),
+            controller.config_status(),
+        )
+        .await
+        {
+            return Ok(status);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("Mihomo controller did not become reachable for the previous session");
+        }
+        tokio::time::sleep(remaining.min(Duration::from_millis(200))).await;
+    }
+}
+
+fn verified_vpn_active(has_active_core: bool, status: CoreStatus, recovery_pending: bool) -> bool {
+    has_active_core && status == CoreStatus::On && !recovery_pending
+}
 
 fn can_retain_warm_core(controller_confirms_tun_off: bool, routes_absent: Option<bool>) -> bool {
     controller_confirms_tun_off && routes_absent == Some(true)
@@ -3738,6 +4445,33 @@ mod route_class_tests {
         assert!(!can_retain_warm_core(false, Some(true)));
         assert!(!can_retain_warm_core(true, Some(false)));
         assert!(!can_retain_warm_core(true, None));
+    }
+
+    #[test]
+    fn saved_session_alone_never_reports_the_vpn_as_connected() {
+        assert!(!verified_vpn_active(false, CoreStatus::On, true));
+        assert!(!verified_vpn_active(false, CoreStatus::Error, true));
+        assert!(!verified_vpn_active(true, CoreStatus::Starting, true));
+        assert!(!verified_vpn_active(true, CoreStatus::Error, true));
+        assert!(!verified_vpn_active(true, CoreStatus::On, true));
+        assert!(verified_vpn_active(true, CoreStatus::On, false));
+    }
+
+    #[test]
+    fn adoption_classifies_only_a_known_tun_state() {
+        assert_eq!(adopted_core_kind(Some(true)), Some(AdoptedCoreKind::Active));
+        assert_eq!(
+            adopted_core_kind(Some(false)),
+            Some(AdoptedCoreKind::Standby)
+        );
+        assert_eq!(adopted_core_kind(None), None);
+    }
+
+    #[test]
+    fn adoption_reloads_only_when_the_staged_runtime_changed() {
+        assert!(runtime_needs_reload(None, "fingerprint"));
+        assert!(runtime_needs_reload(Some("old"), "new"));
+        assert!(!runtime_needs_reload(Some("same"), "same"));
     }
 }
 

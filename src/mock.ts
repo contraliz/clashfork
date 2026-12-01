@@ -28,6 +28,8 @@ const useStaleLatencyFixture =
   typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('fixture') === 'latency-stale'
 const useGlobalUnselectedFixture =
   typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('fixture') === 'global-unselected'
+const useRecoveryPendingFixture =
+  typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('fixture') === 'session-recovery'
 
 function trackMockPending<T>(command: string, promise: Promise<T>): Promise<T> {
   const qaWindow = typeof window === 'undefined'
@@ -197,13 +199,22 @@ if (useGlobalUnselectedFixture) state.selection.globalNodeId = null
 
 const runtime: Snapshot['runtime'] = {
   vpnActive: false,
-  coreStatus: 'off',
-  serviceAvailable: true,
-  serviceMessage: null,
-  lastError: null,
-  activeSummary: useEmptyRulesetFixture ? null : 'Rule · AI',
+  coreStatus: useRecoveryPendingFixture ? 'error' : 'off',
+  serviceAvailable: !useRecoveryPendingFixture,
+  serviceMessage: useRecoveryPendingFixture
+    ? 'Clashfork Service is not available. Reinstall Clashfork to install or repair the service.'
+    : null,
+  lastError: useRecoveryPendingFixture
+    ? 'A previous VPN session may still be active, but the service could not be checked.'
+    : null,
+  activeSummary: useRecoveryPendingFixture
+    ? 'Previous session needs attention'
+    : useEmptyRulesetFixture
+      ? null
+      : 'Rule · AI',
   competingTunnel: useCompetingTunnelFixture,
   pendingReconnectServices: [],
+  recoveryPending: useRecoveryPendingFixture,
 }
 
 function snapshot(): Snapshot {
@@ -251,6 +262,7 @@ const pendingPreview = (id: string, nodes: ImportPreview['nodes'], sourceType: I
   nodeCount: nodes.length,
   unsupportedCount: 0,
   noticeCount: 0,
+  notices: [],
   allowance,
   stale: false,
   nodes,
@@ -331,6 +343,25 @@ export async function invoke(command: string, args?: Record<string, unknown>): P
       previews.set(id, preview)
       return delay(preview)
     }
+    case 'import_wireguard_file': {
+      if (new URLSearchParams(window.location.search).get('fixture') === 'wireguard-cancel') {
+        return null
+      }
+      const id = `preview_${previews.size + 1}`
+      const preview = pendingPreview(
+        id,
+        [{ displayName: 'WireGuard fixture', protocol: 'WireGuard' }],
+        'manual',
+        'Manual nodes',
+        null,
+        { kind: 'unavailable' },
+      )
+      preview.notices = [
+        'Clashfork manages DNS for WireGuard nodes. DNS and ListenPort settings in the file are ignored.',
+      ]
+      previews.set(id, preview)
+      return delay(preview)
+    }
     case 'cancel_import':
       previews.delete(String(args?.previewId))
       return undefined
@@ -338,26 +369,37 @@ export async function invoke(command: string, args?: Record<string, unknown>): P
       const preview = previews.get(String(args?.previewId))
       if (!preview) throw new Error('This import preview expired. Preview the source again.')
       const title = String(args?.title || preview.title)
-      const serviceId = `service_${Date.now()}`
-      state.services.push({
-        id: serviceId,
-        title,
-        sourceType: preview.sourceType === 'subscription' ? 'subscription' : 'manual',
-        sourceHost: preview.sourceHost,
-        nodeCount: preview.nodeCount,
-        missingCount: 0,
-        omittedNodeIds: [],
-        allowance: preview.allowance,
-        stale: false,
-        lastRefreshAt: now(),
-        lastError: null,
-      })
+      const manualService = state.services.find((service) => service.sourceType === 'manual')
+      const serviceId = preview.sourceType === 'subscription'
+        ? `service_${Date.now()}`
+        : manualService?.id ?? `service_${Date.now()}`
+      if (preview.sourceType === 'subscription' || !manualService) {
+        state.services.push({
+          id: serviceId,
+          title: preview.sourceType === 'subscription' ? title : 'Manual nodes',
+          sourceType: preview.sourceType === 'subscription' ? 'subscription' : 'manual',
+          sourceHost: preview.sourceHost,
+          nodeCount: preview.nodeCount,
+          missingCount: 0,
+          omittedNodeIds: [],
+          allowance: preview.allowance,
+          stale: false,
+          lastRefreshAt: now(),
+          lastError: null,
+        })
+      } else {
+        manualService.nodeCount += preview.nodeCount
+        manualService.lastRefreshAt = now()
+      }
+      const serviceTitle = preview.sourceType === 'subscription'
+        ? title
+        : manualService?.title ?? 'Manual nodes'
       for (const [index, imported] of preview.nodes.entries()) {
         state.nodes.push(
           node(
             `node_${Date.now()}_${index}`,
             serviceId,
-            title,
+            serviceTitle,
             imported.displayName,
             imported.protocol,
           ),

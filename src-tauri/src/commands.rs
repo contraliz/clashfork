@@ -61,6 +61,27 @@ pub async fn confirm_import(
 }
 
 #[tauri::command]
+pub fn import_wireguard_file(
+    app: tauri::AppHandle,
+    runtime: Runtime<'_>,
+) -> Result<Option<ImportPreview>, String> {
+    #[cfg(windows)]
+    let owner = app
+        .get_webview_window("main")
+        .and_then(|window| window.hwnd().ok())
+        .map(|handle| handle.0 as isize);
+    #[cfg(not(windows))]
+    let owner = None;
+    let Some(file) = crate::import::choose_wireguard_file(owner).map_err(command_error)? else {
+        return Ok(None);
+    };
+    runtime
+        .preview_wireguard_file(file.contents, file.display_name)
+        .map(Some)
+        .map_err(command_error)
+}
+
+#[tauri::command]
 pub async fn refresh_service(runtime: Runtime<'_>, service_id: String) -> Result<Snapshot, String> {
     runtime
         .refresh_service(&service_id)

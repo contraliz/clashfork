@@ -237,6 +237,14 @@ pub fn active_competing_tunnel() -> bool {
     }
     let alias = String::from_utf16_lossy(&interface.Alias);
     let description = String::from_utf16_lossy(&interface.Description);
+    // This is an advisory about *other* tunnels. ClashforkTUN owning the route is
+    // the expected connected state, not a conflict.
+    if alias
+        .trim_end_matches('\0')
+        .eq_ignore_ascii_case(crate::rules::TUN_DEVICE)
+    {
+        return false;
+    }
     is_tunnel_route(
         interface.OperStatus == IfOperStatusUp,
         interface.Type == IF_TYPE_TUNNEL || interface.TunnelType != TUNNEL_TYPE_NONE,

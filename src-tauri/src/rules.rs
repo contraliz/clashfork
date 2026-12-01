@@ -519,7 +519,10 @@ fn normalized_node_proxy(node: &NodeView, raw: &Value) -> Result<Option<(Mapping
         .cloned()
         .context("A stored node definition is invalid.")?;
     let kind = required_str(&proxy, "type")?.to_ascii_lowercase();
-    if !matches!(kind.as_str(), "trojan" | "ss" | "vmess" | "vless") {
+    if !matches!(
+        kind.as_str(),
+        "trojan" | "ss" | "vmess" | "vless" | "wireguard"
+    ) {
         return Ok(None);
     }
     map_insert(&mut proxy, "name", Value::String(node.core_name.clone()));

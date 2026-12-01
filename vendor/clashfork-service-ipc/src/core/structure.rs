@@ -63,6 +63,12 @@ impl ProtocolInfo {
             && self.protocol.revision >= crate::MIN_SERVICE_REVISION_FOR_RUNTIME_STAGING
     }
 
+    /// Whether this service can re-lease a running core without restarting it.
+    pub const fn supports_session_adoption(&self) -> bool {
+        self.protocol.epoch == ProtocolVersion::current().epoch
+            && self.protocol.revision >= crate::MIN_SERVICE_REVISION_FOR_SESSION_ADOPTION
+    }
+
     pub const fn supports_runtime_file_read(&self) -> bool {
         self.protocol.epoch == ProtocolVersion::current().epoch
             && self.protocol.revision >= crate::MIN_SERVICE_REVISION_FOR_RUNTIME_FILE_READ
@@ -159,6 +165,17 @@ pub struct OwnerSessionHandle {
     pub generation: u64,
 }
 
+/// Re-leases the currently running core to a new app instance without restarting it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptClashRequest {
+    pub proposed_session_token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptClashResult {
+    pub session: OwnerSessionHandle,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartClashResult {
     pub session: OwnerSessionHandle,
@@ -231,6 +248,7 @@ pub enum ServiceErrorCode {
     ProxyClearFailed = 1010,
     ProxyApplyFailed = 1011,
     AppDataRootNotOwned = 1012,
+    CoreNotRunning = 1013,
 }
 
 pub fn owner_key(identity: &OwnerIdentity) -> String {
@@ -407,6 +425,18 @@ mod tests {
         );
         assert!(!older.supports_client(ProtocolVersion::current(), crate::MIN_REQUIRED_SERVICE_REVISION));
         assert!(ProtocolInfo::current().supports_runtime_staging());
+    }
+
+    #[test]
+    fn session_adoption_is_a_separate_capability_gate() {
+        assert!(ProtocolInfo::current().supports_session_adoption());
+        let mut older = ProtocolInfo::current();
+        older.protocol.revision = crate::MIN_SERVICE_REVISION_FOR_SESSION_ADOPTION - 1;
+        assert!(!older.supports_session_adoption());
+        older.protocol.epoch += 1;
+        older.protocol.revision = crate::MIN_SERVICE_REVISION_FOR_SESSION_ADOPTION;
+        assert!(!older.supports_session_adoption());
+        assert_eq!(ServiceErrorCode::CoreNotRunning as u16, 1013);
     }
 
     #[test]

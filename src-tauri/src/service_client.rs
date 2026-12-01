@@ -7,8 +7,9 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use clashfork_service_ipc::{
-    OwnerCredentials, OwnerSessionProof, ProtocolInfo, RuntimeBundle, ServiceErrorCode,
-    StageRuntimeOutcome, StartClashRequest, StartClashResult,
+    AdoptClashRequest, OwnerCredentials, OwnerSessionProof, ProtocolInfo, RuntimeBundle,
+    ServiceErrorCode, ServiceStatusSnapshot, StageRuntimeOutcome, StartClashRequest,
+    StartClashResult,
 };
 use sha2::{Digest as _, Sha256};
 use std::path::Path;
@@ -96,7 +97,12 @@ pub async fn already_owned_session(
                 .to_owned(),
         ));
     };
-    secrets.last_session = Some(stored_session(&proof.token, proof.generation));
+    let recovered = StoredSession {
+        token: proof.token.clone(),
+        generation: proof.generation,
+        ..stored
+    };
+    secrets.last_session = Some(recovered);
     match clashfork_service_ipc::stop_clash(&credentials, &proof).await {
         Ok(response) if response.code == 0 => {
             secrets.last_session = None;
@@ -115,6 +121,54 @@ fn proof_for_active_session(generation: Option<u64>, token: &str) -> Option<Owne
         generation: generation?,
         token: token.to_owned(),
     })
+}
+
+pub async fn status(paths: &AppPaths) -> Result<ServiceStatusSnapshot> {
+    let credentials = security::current_owner_credentials(&paths.data_root)?;
+    let response = clashfork_service_ipc::get_status(&credentials)
+        .await
+        .context("the service session could not be inspected")?;
+    if response.code != 0 {
+        bail!(safe_service_message(response.code, &response.message));
+    }
+    response
+        .data
+        .context("the service did not return its session status")
+}
+
+/// Re-leases the currently running core to this app instance without restarting it.
+pub async fn adopt(paths: &AppPaths, session_token: &str) -> Result<OwnerSessionProof> {
+    let credentials = security::current_owner_credentials(&paths.data_root)?;
+    let response = clashfork_service_ipc::adopt_clash(
+        &credentials,
+        &AdoptClashRequest {
+            proposed_session_token: session_token.to_owned(),
+        },
+    )
+    .await
+    .context(SERVICE_UNAVAILABLE)?;
+    if response.code != 0 {
+        bail!(safe_service_message(response.code, &response.message));
+    }
+    let result = response
+        .data
+        .context("Clashfork Service did not return an adopted session")?;
+    Ok(OwnerSessionProof {
+        generation: result.session.generation,
+        token: session_token.to_owned(),
+    })
+}
+
+/// Stops the active same-owner core without needing its previous session proof.
+pub async fn force_stop(paths: &AppPaths) -> Result<()> {
+    let credentials = security::current_owner_credentials(&paths.data_root)?;
+    let response = clashfork_service_ipc::force_stop_clash(&credentials)
+        .await
+        .context(SERVICE_UNAVAILABLE)?;
+    if response.code == 0 || response.code == ServiceErrorCode::NotActive as u16 {
+        return Ok(());
+    }
+    bail!(safe_service_message(response.code, &response.message))
 }
 
 pub async fn start(
@@ -260,7 +314,44 @@ pub fn stored_session(token: &str, generation: u64) -> StoredSession {
     StoredSession {
         token: token.to_owned(),
         generation,
+        controller_port: None,
+        controller_secret: None,
+        dns_port: None,
+        runtime_fingerprint: None,
     }
+}
+
+/// Records everything needed to adopt the owned core after an app restart.
+pub fn stored_session_for(
+    token: &str,
+    generation: u64,
+    controller: &ControllerConfig,
+    runtime_fingerprint: Option<String>,
+) -> StoredSession {
+    StoredSession {
+        token: token.to_owned(),
+        generation,
+        controller_port: Some(controller.port),
+        controller_secret: Some(controller.secret.clone()),
+        dns_port: Some(controller.dns_port),
+        runtime_fingerprint,
+    }
+}
+
+pub fn stored_controller(stored: &StoredSession) -> Option<ControllerConfig> {
+    Some(ControllerConfig {
+        port: stored.controller_port?,
+        secret: stored.controller_secret.clone()?,
+        dns_port: stored.dns_port?,
+    })
+}
+
+/// SHA-256 of the exact YAML staged into the running core.
+pub fn runtime_fingerprint(yaml: &str) -> String {
+    Sha256::digest(yaml.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 pub fn safe_service_message(code: u16, message: &str) -> String {
@@ -284,6 +375,9 @@ pub fn safe_service_message(code: u16, message: &str) -> String {
         }
         x if x == ServiceErrorCode::AppDataRootNotOwned as u16 => {
             "The application data folder has the wrong owner"
+        }
+        x if x == ServiceErrorCode::CoreNotRunning as u16 => {
+            "The previous core is no longer running"
         }
         _ => "The Clashfork service rejected the request",
     };
@@ -452,6 +546,38 @@ mod tests {
         .await;
         assert!(result.is_err());
         server.abort();
+    }
+
+    #[test]
+    fn stored_session_keeps_the_controller_needed_for_a_restart_adoption() {
+        let controller = ControllerConfig {
+            port: 19197,
+            secret: "fixture-secret".into(),
+            dns_port: 19198,
+        };
+        let session = stored_session_for(
+            "aa".repeat(32).as_str(),
+            12,
+            &controller,
+            Some("hash".into()),
+        );
+        let restored = stored_controller(&session).expect("controller must survive the round trip");
+        assert_eq!(restored.port, 19197);
+        assert_eq!(restored.secret, "fixture-secret");
+        assert_eq!(restored.dns_port, 19198);
+        assert_eq!(session.runtime_fingerprint.as_deref(), Some("hash"));
+    }
+
+    #[test]
+    fn runtime_fingerprint_changes_with_the_generated_yaml() {
+        assert_eq!(
+            runtime_fingerprint("mode: rule\n"),
+            runtime_fingerprint("mode: rule\n")
+        );
+        assert_ne!(
+            runtime_fingerprint("mode: rule\n"),
+            runtime_fingerprint("mode: global\n")
+        );
     }
 }
 

@@ -149,6 +149,14 @@ export function DashboardPage({ snapshot, onSnapshot, onError }: Props) {
           Another active tunnel adapter currently owns the selected outbound route. Pause it before connecting Clashfork. Clashfork has not changed system routing.
         </Banner>
       ) : null}
+      {runtime.recoveryPending ? (
+        <Banner tone="warning">
+          {runtime.serviceAvailable
+            ? runtime.lastError ??
+              'A previous VPN session is being verified and reattached. Clashfork reports Connected only after the controller and TUN routes check out.'
+            : 'A previous VPN session could not be verified because the TUN service is unavailable. Clashfork will retry automatically when the service returns.'}
+        </Banner>
+      ) : null}
       {runtime.pendingReconnectServices.length > 0 ? (
         <Banner tone="warning">
           A selected node was updated by subscription refresh. The connected session keeps its current endpoint until you reconnect.

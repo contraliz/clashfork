@@ -13,6 +13,8 @@ use serde_yaml_ng::{Mapping, Value};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    str::FromStr,
     sync::OnceLock,
     time::Duration,
 };
@@ -24,7 +26,41 @@ const MAX_REDIRECTS: usize = 4;
 const MAX_FETCH_ATTEMPTS: usize = 3;
 const MAX_FETCH_ATTEMPT_TIME: Duration = Duration::from_secs(12);
 const MAX_FETCH_TIME: Duration = Duration::from_secs(40);
-const SUPPORTED_TYPES: [&str; 4] = ["trojan", "ss", "vmess", "vless"];
+const SUPPORTED_TYPES: [&str; 5] = ["trojan", "ss", "vmess", "vless", "wireguard"];
+const WIREGUARD_TOP_LEVEL_KEYS: &[&str] = &[
+    "type",
+    "name",
+    "ip",
+    "ipv6",
+    "private-key",
+    "public-key",
+    "pre-shared-key",
+    "reserved",
+    "allowed-ips",
+    "server",
+    "port",
+    "peers",
+    "persistent-keepalive",
+    "udp",
+    "mtu",
+];
+const WIREGUARD_PEER_KEYS: &[&str] = &[
+    "server",
+    "port",
+    "public-key",
+    "pre-shared-key",
+    "reserved",
+    "allowed-ips",
+];
+const WIREGUARD_FLAT_PEER_KEYS: &[&str] = &[
+    "server",
+    "port",
+    "public-key",
+    "pre-shared-key",
+    "reserved",
+    "allowed-ips",
+];
+const WIREGUARD_DNS_NOTICE: &str = "Clashfork manages DNS for WireGuard nodes. DNS and ListenPort settings in the file are ignored.";
 const SUBSCRIPTION_ACCEPT: &str =
     "application/yaml, application/x-yaml, text/yaml, text/plain;q=0.9, */*;q=0.8";
 
@@ -147,6 +183,7 @@ pub struct ParsedSource {
     pub nodes: Vec<ParsedNode>,
     pub unsupported_count: usize,
     pub notice_count: usize,
+    pub notices: Vec<String>,
     pub allowance: Allowance,
     fetch_summary: Option<FetchSummary>,
 }
@@ -171,6 +208,7 @@ impl ParsedSource {
             node_count: self.nodes.len(),
             unsupported_count: self.unsupported_count,
             notice_count: self.notice_count,
+            notices: self.notices.clone(),
             allowance: self.allowance.clone(),
             stale: false,
             nodes: self
@@ -235,6 +273,7 @@ async fn fetch_source_with_host_policy(
                 nodes: vec![node],
                 unsupported_count: 0,
                 notice_count: 0,
+                notices: Vec::new(),
                 allowance: Allowance::Unavailable,
                 fetch_summary: None,
             })
@@ -370,7 +409,7 @@ async fn fetch_subscription_once(
     if nodes.is_empty() {
         return Err(format_response_parse_error(
             anyhow::anyhow!(
-                "The subscription contained no supported Trojan, Shadowsocks, VMess, or VLESS nodes."
+                "The subscription contained no supported Trojan, Shadowsocks, VMess, VLESS, or WireGuard nodes."
             ),
             response.summary,
         ));
@@ -382,6 +421,7 @@ async fn fetch_subscription_once(
         nodes,
         unsupported_count,
         notice_count,
+        notices: Vec::new(),
         allowance,
         fetch_summary: Some(FetchSummary {
             response: response.summary,
@@ -1079,8 +1119,29 @@ fn proxy_fingerprint(mapping: &Mapping) -> Option<String> {
             .unwrap_or_default()
     };
     let kind = field("type").to_ascii_lowercase();
-    let server = field("server");
-    let port = field("port");
+    let mut server = field("server");
+    let mut port = field("port");
+    if kind == "wireguard" {
+        if let Some(peer) = mapping
+            .get(Value::String("peers".into()))
+            .and_then(Value::as_sequence)
+            .and_then(|peers| peers.first())
+            .and_then(Value::as_mapping)
+        {
+            let peer_field = |key: &str| {
+                peer.get(Value::String(key.into()))
+                    .and_then(|value| match value {
+                        Value::String(value) => Some(value.clone()),
+                        Value::Number(value) => Some(value.to_string()),
+                        Value::Bool(value) => Some(value.to_string()),
+                        _ => None,
+                    })
+                    .unwrap_or_default()
+            };
+            server = peer_field("server");
+            port = peer_field("port");
+        }
+    }
     if server.is_empty() || port.is_empty() {
         return None;
     }
@@ -1088,6 +1149,7 @@ fn proxy_fingerprint(mapping: &Mapping) -> Option<String> {
         "trojan" => field("password"),
         "ss" => format!("{}:{}", field("cipher"), field("password")),
         "vmess" | "vless" => field("uuid"),
+        "wireguard" => format!("{}:{}", field("private-key"), field("peers")),
         _ => return None,
     };
     let transport = format!("{}:{}", field("network"), field("ws-opts"));
@@ -1096,6 +1158,8 @@ fn proxy_fingerprint(mapping: &Mapping) -> Option<String> {
         &kind,
         &server,
         &port,
+        &field("ip"),
+        &field("ipv6"),
         &field("sni"),
         &field("servername"),
         &secret,
@@ -1246,6 +1310,9 @@ fn sanitize_proxy(mapping: &Mapping, index: usize) -> std::result::Result<Parsed
         .ok_or(())?;
     if !SUPPORTED_TYPES.contains(&kind.as_str()) {
         return Err(());
+    }
+    if kind == "wireguard" {
+        return sanitize_wireguard_proxy(mapping, &name);
     }
     let server = mapping
         .get(Value::String("server".into()))
@@ -1418,6 +1485,7 @@ fn sanitize_proxy(mapping: &Mapping, index: usize) -> std::result::Result<Parsed
         "ss" => "Shadowsocks",
         "vmess" => "VMess",
         "vless" => "VLESS",
+        "wireguard" => "WireGuard",
         _ => "Unknown",
     }
     .to_owned();
@@ -1430,6 +1498,754 @@ fn sanitize_proxy(mapping: &Mapping, index: usize) -> std::result::Result<Parsed
         port,
         secret_material,
         proxy: Value::Mapping(clean),
+    })
+}
+
+#[derive(Debug, Clone)]
+struct WireGuardPeer {
+    server: String,
+    port: u16,
+    public_key: String,
+    pre_shared_key: Option<String>,
+    reserved: Option<[u8; 3]>,
+    allowed_ips: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct WireGuardConfig {
+    ip: Option<String>,
+    ipv6: Option<String>,
+    private_key: String,
+    peers: Vec<WireGuardPeer>,
+    persistent_keepalive: Option<u32>,
+    mtu: Option<u32>,
+    udp: bool,
+}
+
+impl WireGuardConfig {
+    fn into_mapping(&self) -> Mapping {
+        let mut clean = Mapping::new();
+        clean.insert("type".into(), Value::String("wireguard".into()));
+        if let Some(ip) = &self.ip {
+            clean.insert("ip".into(), Value::String(ip.clone()));
+        }
+        if let Some(ipv6) = &self.ipv6 {
+            clean.insert("ipv6".into(), Value::String(ipv6.clone()));
+        }
+        clean.insert(
+            "private-key".into(),
+            Value::String(self.private_key.clone()),
+        );
+        let peers = self
+            .peers
+            .iter()
+            .map(|peer| {
+                let mut mapping = Mapping::new();
+                mapping.insert("server".into(), Value::String(peer.server.clone()));
+                mapping.insert("port".into(), Value::from(peer.port));
+                mapping.insert("public-key".into(), Value::String(peer.public_key.clone()));
+                if let Some(key) = &peer.pre_shared_key {
+                    mapping.insert("pre-shared-key".into(), Value::String(key.clone()));
+                }
+                if let Some(reserved) = peer.reserved {
+                    mapping.insert(
+                        "reserved".into(),
+                        Value::Sequence(reserved.into_iter().map(Value::from).collect()),
+                    );
+                }
+                mapping.insert(
+                    "allowed-ips".into(),
+                    Value::Sequence(
+                        peer.allowed_ips
+                            .iter()
+                            .cloned()
+                            .map(Value::String)
+                            .collect(),
+                    ),
+                );
+                Value::Mapping(mapping)
+            })
+            .collect();
+        clean.insert("peers".into(), Value::Sequence(peers));
+        if let Some(keepalive) = self.persistent_keepalive {
+            clean.insert("persistent-keepalive".into(), Value::from(keepalive));
+        }
+        if let Some(mtu) = self.mtu {
+            clean.insert("mtu".into(), Value::from(mtu));
+        }
+        clean.insert("udp".into(), Value::Bool(self.udp));
+        clean
+    }
+}
+
+fn wireguard_field<'a>(mapping: &'a Mapping, key: &str) -> Result<Option<&'a Value>> {
+    let mut found = None;
+    for (candidate, value) in mapping {
+        let Some(candidate) = candidate.as_str() else {
+            bail!("A WireGuard profile contains an invalid field name.");
+        };
+        if candidate.eq_ignore_ascii_case(key) {
+            if found.is_some() {
+                bail!("A WireGuard profile contains the same field twice.");
+            }
+            found = Some(value);
+        }
+    }
+    Ok(found)
+}
+
+fn validate_wireguard_keys(mapping: &Mapping, allowed: &[&str]) -> Result<()> {
+    for (key, _) in mapping {
+        let Some(key) = key.as_str() else {
+            bail!("A WireGuard profile contains an invalid field name.");
+        };
+        if !allowed
+            .iter()
+            .any(|allowed| key.eq_ignore_ascii_case(allowed))
+        {
+            bail!("A WireGuard profile contains an unsupported option.");
+        }
+    }
+    Ok(())
+}
+
+fn wireguard_string<'a>(mapping: &'a Mapping, key: &str) -> Result<Option<&'a str>> {
+    match wireguard_field(mapping, key)? {
+        None => Ok(None),
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(value.trim())),
+        Some(_) => bail!("A WireGuard profile contains an invalid text field."),
+    }
+}
+
+fn required_wireguard_string<'a>(mapping: &'a Mapping, key: &str) -> Result<&'a str> {
+    wireguard_string(mapping, key)?
+        .with_context(|| format!("A WireGuard profile is missing its {key} field."))
+}
+
+fn validate_wireguard_key(value: &str) -> Result<String> {
+    let decoded = STANDARD
+        .decode(value.trim())
+        .map_err(|_| anyhow::anyhow!("A WireGuard key is not valid base64."))?;
+    if decoded.len() != 32 {
+        bail!("WireGuard keys must decode to exactly 32 bytes.");
+    }
+    Ok(value.trim().to_owned())
+}
+
+fn parse_wireguard_port(value: &Value) -> Result<u16> {
+    let port = match value {
+        Value::Number(number) => number.as_u64(),
+        Value::String(value) => value.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+    .and_then(|value| u16::try_from(value).ok())
+    .filter(|value| *value > 0)
+    .context("A WireGuard endpoint has an invalid port.")?;
+    Ok(port)
+}
+
+fn validate_wireguard_server(value: &str) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.len() > 253
+        || value
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+        || value.contains([',', '/', '\\'])
+    {
+        bail!("A WireGuard endpoint is invalid.");
+    }
+    if let Some(inner) = value
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+    {
+        let address = Ipv6Addr::from_str(inner)
+            .map_err(|_| anyhow::anyhow!("A WireGuard endpoint is invalid."))?;
+        return Ok(address.to_string());
+    }
+    if value.contains(['[', ']']) {
+        bail!("A WireGuard endpoint is invalid.");
+    }
+    if let Ok(address) = Ipv4Addr::from_str(value) {
+        return Ok(address.to_string());
+    }
+    if let Ok(address) = Ipv6Addr::from_str(value) {
+        return Ok(address.to_string());
+    }
+    if value.contains(':') {
+        bail!("WireGuard IPv6 endpoints must use bracketed addresses.");
+    }
+    let value = value.strip_suffix('.').unwrap_or(value);
+    if value.is_empty() {
+        bail!("A WireGuard endpoint is invalid.");
+    }
+    for label in value.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            bail!("A WireGuard endpoint is invalid.");
+        }
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+fn parse_wireguard_endpoint(value: &str) -> Result<(String, u16)> {
+    let value = value.trim();
+    let (server, port) = if let Some(rest) = value.strip_prefix('[') {
+        let (host, rest) = rest
+            .split_once(']')
+            .context("A WireGuard endpoint is invalid.")?;
+        let port = rest
+            .strip_prefix(':')
+            .context("A WireGuard endpoint is missing its port.")?;
+        (host, port)
+    } else {
+        let (host, port) = value
+            .rsplit_once(':')
+            .context("A WireGuard endpoint is missing its port.")?;
+        if host.contains(':') {
+            bail!("WireGuard IPv6 endpoints must use bracketed addresses.");
+        }
+        (host, port)
+    };
+    let server = validate_wireguard_server(server)?;
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port > 0)
+        .context("A WireGuard endpoint has an invalid port.")?;
+    Ok((server, port))
+}
+
+fn parse_wireguard_cidr(value: &str) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().any(|character| character.is_control()) {
+        bail!("A WireGuard AllowedIPs entry is invalid.");
+    }
+    let (address, prefix) = match value.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix)),
+        None => (value, None),
+    };
+    let address = IpAddr::from_str(address)
+        .map_err(|_| anyhow::anyhow!("A WireGuard AllowedIPs entry is invalid."))?;
+    let prefix = match (address, prefix) {
+        (IpAddr::V4(_), None) => 32,
+        (IpAddr::V6(_), None) => 128,
+        (IpAddr::V4(_), Some(prefix)) => prefix
+            .parse::<u8>()
+            .ok()
+            .filter(|prefix| *prefix <= 32)
+            .context("A WireGuard AllowedIPs prefix is invalid.")?,
+        (IpAddr::V6(_), Some(prefix)) => prefix
+            .parse::<u8>()
+            .ok()
+            .filter(|prefix| *prefix <= 128)
+            .context("A WireGuard AllowedIPs prefix is invalid.")?,
+    };
+    Ok(format!("{address}/{prefix}"))
+}
+
+fn parse_wireguard_address(value: &str, ipv4: bool) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().any(|character| character.is_control()) {
+        bail!("A WireGuard tunnel address is invalid.");
+    }
+    let (address, prefix) = match value.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix)),
+        None => (value, None),
+    };
+    let address = IpAddr::from_str(address)
+        .map_err(|_| anyhow::anyhow!("A WireGuard tunnel address is invalid."))?;
+    let prefix = match (address, ipv4, prefix) {
+        (IpAddr::V4(_), true, None) => 32,
+        (IpAddr::V6(_), false, None) => 128,
+        (IpAddr::V4(_), true, Some(prefix)) => prefix
+            .parse::<u8>()
+            .ok()
+            .filter(|prefix| *prefix <= 32)
+            .context("A WireGuard IPv4 prefix is invalid.")?,
+        (IpAddr::V6(_), false, Some(prefix)) => prefix
+            .parse::<u8>()
+            .ok()
+            .filter(|prefix| *prefix <= 128)
+            .context("A WireGuard IPv6 prefix is invalid.")?,
+        _ => bail!("A WireGuard tunnel address has the wrong address family."),
+    };
+    Ok(format!("{address}/{prefix}"))
+}
+
+fn parse_wireguard_address_any(value: &str) -> Result<(bool, String)> {
+    let value = value.trim();
+    let address = value.split_once('/').map_or(value, |(address, _)| address);
+    match IpAddr::from_str(address) {
+        Ok(IpAddr::V4(_)) => Ok((true, parse_wireguard_address(value, true)?)),
+        Ok(IpAddr::V6(_)) => Ok((false, parse_wireguard_address(value, false)?)),
+        Err(_) => bail!("A WireGuard tunnel address is invalid."),
+    }
+}
+
+fn parse_wireguard_allowed_ips(value: &Value) -> Result<Vec<String>> {
+    let entries: Vec<&str> = match value {
+        Value::String(value) => value.split(',').map(str::trim).collect(),
+        Value::Sequence(values) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::trim)
+                    .context("A WireGuard AllowedIPs entry is invalid.")
+            })
+            .collect::<Result<_>>()?,
+        _ => bail!("A WireGuard AllowedIPs field is invalid."),
+    };
+    if entries.is_empty() {
+        bail!("A WireGuard AllowedIPs field is empty.");
+    }
+    let mut allowed = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.is_empty() {
+            bail!("A WireGuard AllowedIPs entry is invalid.");
+        }
+        allowed.push(parse_wireguard_cidr(entry)?);
+    }
+    Ok(allowed)
+}
+
+fn parse_wireguard_reserved(value: &Value) -> Result<[u8; 3]> {
+    let bytes: Vec<u8> = match value {
+        Value::Sequence(values) => {
+            if values.len() != 3 {
+                bail!("A WireGuard reserved value must contain exactly three bytes.");
+            }
+            values
+                .iter()
+                .map(|value| match value {
+                    Value::Number(number) => number
+                        .as_u64()
+                        .and_then(|value| u8::try_from(value).ok())
+                        .context("A WireGuard reserved value is invalid."),
+                    Value::String(value) => value
+                        .trim()
+                        .parse::<u8>()
+                        .context("A WireGuard reserved value is invalid."),
+                    _ => bail!("A WireGuard reserved value is invalid."),
+                })
+                .collect::<Result<_>>()?
+        }
+        Value::String(value) => {
+            let value = value.trim();
+            STANDARD
+                .decode(value)
+                .or_else(|_| STANDARD_NO_PAD.decode(value))
+                .map_err(|_| anyhow::anyhow!("A WireGuard reserved value is invalid."))?
+        }
+        _ => bail!("A WireGuard reserved value is invalid."),
+    };
+    let bytes: [u8; 3] = bytes.try_into().map_err(|_| {
+        anyhow::anyhow!("A WireGuard reserved value must contain exactly three bytes.")
+    })?;
+    Ok(bytes)
+}
+
+fn parse_wireguard_keepalive(mapping: &Mapping) -> Result<Option<u32>> {
+    let Some(value) = wireguard_field(mapping, "persistent-keepalive")? else {
+        return Ok(None);
+    };
+    let keepalive = match value {
+        Value::Number(number) => number.as_u64(),
+        Value::String(value) => value.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+    .and_then(|value| u32::try_from(value).ok())
+    .filter(|value| *value <= 65_535)
+    .context("A WireGuard keepalive value is invalid.")?;
+    Ok(Some(keepalive))
+}
+
+fn parse_wireguard_mtu(mapping: &Mapping) -> Result<Option<u32>> {
+    let Some(value) = wireguard_field(mapping, "mtu")? else {
+        return Ok(None);
+    };
+    let mtu = match value {
+        Value::Number(number) => number.as_u64(),
+        Value::String(value) => value.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+    .filter(|value| (576..=9_000).contains(value))
+    .context("A WireGuard MTU value must be between 576 and 9000.")?;
+    Ok(Some(mtu as u32))
+}
+
+fn parse_wireguard_udp(mapping: &Mapping) -> Result<bool> {
+    match wireguard_field(mapping, "udp")? {
+        None => Ok(true),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => bail!("A WireGuard UDP field is invalid."),
+    }
+}
+
+fn default_wireguard_allowed_ips(ip: &Option<String>, ipv6: &Option<String>) -> Vec<String> {
+    let mut allowed = Vec::new();
+    if ip.is_some() {
+        allowed.push("0.0.0.0/0".to_owned());
+    }
+    if ipv6.is_some() {
+        allowed.push("::/0".to_owned());
+    }
+    allowed
+}
+
+fn parse_wireguard_peer(
+    mapping: &Mapping,
+    default_allowed_ips: &[String],
+    require_allowed_ips: bool,
+    validate_keys: bool,
+) -> Result<WireGuardPeer> {
+    if validate_keys {
+        validate_wireguard_keys(mapping, WIREGUARD_PEER_KEYS)?;
+    }
+    let server = validate_wireguard_server(required_wireguard_string(mapping, "server")?)?;
+    let port = parse_wireguard_port(
+        wireguard_field(mapping, "port")?.context("A WireGuard peer is missing its port.")?,
+    )?;
+    let public_key = validate_wireguard_key(required_wireguard_string(mapping, "public-key")?)?;
+    let pre_shared_key = wireguard_string(mapping, "pre-shared-key")?
+        .map(validate_wireguard_key)
+        .transpose()?;
+    let reserved = wireguard_field(mapping, "reserved")?
+        .map(parse_wireguard_reserved)
+        .transpose()?;
+    let allowed_ips = match wireguard_field(mapping, "allowed-ips")? {
+        Some(value) => parse_wireguard_allowed_ips(value)?,
+        None if require_allowed_ips => {
+            bail!("A WireGuard peer is missing its allowed-ips field.")
+        }
+        None => default_allowed_ips.to_vec(),
+    };
+    if allowed_ips.is_empty() {
+        bail!("A WireGuard peer is missing its allowed-ips field.");
+    }
+    Ok(WireGuardPeer {
+        server,
+        port,
+        public_key,
+        pre_shared_key,
+        reserved,
+        allowed_ips,
+    })
+}
+
+fn parse_wireguard_mapping(mapping: &Mapping) -> Result<WireGuardConfig> {
+    validate_wireguard_keys(mapping, WIREGUARD_TOP_LEVEL_KEYS)?;
+    let ip = wireguard_string(mapping, "ip")?
+        .map(|value| parse_wireguard_address(value, true))
+        .transpose()?;
+    let ipv6 = wireguard_string(mapping, "ipv6")?
+        .map(|value| parse_wireguard_address(value, false))
+        .transpose()?;
+    if ip.is_none() && ipv6.is_none() {
+        bail!("A WireGuard profile is missing its tunnel address.");
+    }
+    let private_key = validate_wireguard_key(required_wireguard_string(mapping, "private-key")?)?;
+    let default_allowed_ips = default_wireguard_allowed_ips(&ip, &ipv6);
+    let peers = match wireguard_field(mapping, "peers")? {
+        Some(value) => {
+            if WIREGUARD_FLAT_PEER_KEYS
+                .iter()
+                .any(|key| wireguard_field(mapping, key).ok().flatten().is_some())
+            {
+                bail!("A WireGuard profile cannot mix top-level peer fields with a peers list.");
+            }
+            let peers = value
+                .as_sequence()
+                .context("A WireGuard peers field is invalid.")?;
+            if peers.is_empty() {
+                bail!("A WireGuard peers list is empty.");
+            }
+            peers
+                .iter()
+                .map(|peer| {
+                    peer.as_mapping()
+                        .context("A WireGuard peer is invalid.")
+                        .and_then(|peer| {
+                            parse_wireguard_peer(peer, &default_allowed_ips, true, true)
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+        None => vec![parse_wireguard_peer(
+            mapping,
+            &default_allowed_ips,
+            false,
+            false,
+        )?],
+    };
+    Ok(WireGuardConfig {
+        ip,
+        ipv6,
+        private_key,
+        peers,
+        persistent_keepalive: parse_wireguard_keepalive(mapping)?,
+        mtu: parse_wireguard_mtu(mapping)?,
+        udp: parse_wireguard_udp(mapping)?,
+    })
+}
+
+fn sanitize_wireguard_proxy(mapping: &Mapping, name: &str) -> std::result::Result<ParsedNode, ()> {
+    let config = parse_wireguard_mapping(mapping).map_err(|_| ())?;
+    let clean = config.into_mapping();
+    let first_peer = config.peers.first().ok_or(())?;
+    Ok(ParsedNode {
+        source_id: source_identity("wireguard", name, &clean),
+        display_name: name.to_owned(),
+        protocol: "WireGuard".to_owned(),
+        server: first_peer.server.clone(),
+        port: first_peer.port,
+        secret_material: proxy_fingerprint(mapping).unwrap_or_default(),
+        proxy: Value::Mapping(clean),
+    })
+}
+
+fn strip_wireguard_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'#' && (index == 0 || bytes[index - 1].is_ascii_whitespace()) {
+            return &line[..index];
+        }
+    }
+    line
+}
+
+fn parse_wireguard_conf_mapping(input: &str) -> Result<Mapping> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Interface,
+        Peer,
+    }
+
+    let mut section = None;
+    let mut interface_seen = false;
+    let mut peer_seen = false;
+    let mut interface = BTreeMap::<String, String>::new();
+    let mut peer = BTreeMap::<String, String>::new();
+
+    for raw_line in input.trim_start_matches('\u{feff}').lines() {
+        let line = strip_wireguard_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            let name = line
+                .strip_prefix('[')
+                .and_then(|line| line.strip_suffix(']'))
+                .context("A WireGuard section header is invalid.")?
+                .trim()
+                .to_ascii_lowercase();
+            match name.as_str() {
+                "interface" => {
+                    if interface_seen {
+                        bail!("The WireGuard file contains more than one [Interface] section.");
+                    }
+                    interface_seen = true;
+                    section = Some(Section::Interface);
+                }
+                "peer" => {
+                    if peer_seen {
+                        bail!("The WireGuard file contains more than one [Peer] section.");
+                    }
+                    peer_seen = true;
+                    section = Some(Section::Peer);
+                }
+                _ => bail!("The WireGuard file contains an unsupported section."),
+            }
+            continue;
+        }
+        let (key, value) = line
+            .split_once('=')
+            .context("A WireGuard directive is malformed.")?;
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if key.is_empty() || value.is_empty() {
+            bail!("A WireGuard directive is malformed.");
+        }
+        if matches!(
+            key.as_str(),
+            "preup" | "postup" | "predown" | "postdown" | "saveconfig"
+        ) {
+            bail!("WireGuard hooks and script directives are not supported.");
+        }
+        let target = match section {
+            Some(Section::Interface) => &mut interface,
+            Some(Section::Peer) => &mut peer,
+            None => bail!("A WireGuard directive appears before its section header."),
+        };
+        if target.insert(key, value.to_owned()).is_some() {
+            bail!("The WireGuard file contains a duplicate directive.");
+        }
+    }
+    if !interface_seen {
+        bail!("The WireGuard file is missing its [Interface] section.");
+    }
+    if !peer_seen {
+        bail!("The WireGuard file is missing its [Peer] section.");
+    }
+
+    let allowed_interface = ["privatekey", "address", "dns", "listenport", "mtu"];
+    for key in interface.keys() {
+        if !allowed_interface.contains(&key.as_str()) {
+            bail!("The WireGuard file contains an unsupported [Interface] directive.");
+        }
+    }
+    let allowed_peer = [
+        "publickey",
+        "presharedkey",
+        "allowedips",
+        "endpoint",
+        "persistentkeepalive",
+    ];
+    for key in peer.keys() {
+        if !allowed_peer.contains(&key.as_str()) {
+            bail!("The WireGuard file contains an unsupported [Peer] directive.");
+        }
+    }
+
+    let mut clean = Mapping::new();
+    clean.insert("type".into(), Value::String("wireguard".into()));
+    let private_key = interface
+        .get("privatekey")
+        .context("The WireGuard file is missing its PrivateKey.")?;
+    clean.insert(
+        "private-key".into(),
+        Value::String(validate_wireguard_key(private_key)?),
+    );
+
+    let mut ipv4 = None;
+    let mut ipv6 = None;
+    if let Some(addresses) = interface.get("address") {
+        for address in addresses
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let (is_ipv4, address) = parse_wireguard_address_any(address)?;
+            if is_ipv4 {
+                if ipv4.replace(address).is_some() {
+                    bail!("The WireGuard file contains more than one IPv4 address.");
+                }
+            } else if ipv6.replace(address).is_some() {
+                bail!("The WireGuard file contains more than one IPv6 address.");
+            }
+        }
+    }
+    if ipv4.is_none() && ipv6.is_none() {
+        bail!("The WireGuard file is missing its Address.");
+    }
+    if let Some(ipv4) = ipv4 {
+        clean.insert("ip".into(), Value::String(ipv4));
+    }
+    if let Some(ipv6) = ipv6 {
+        clean.insert("ipv6".into(), Value::String(ipv6));
+    }
+    if let Some(listen_port) = interface.get("listenport") {
+        listen_port
+            .parse::<u16>()
+            .context("The WireGuard file has an invalid ListenPort.")?;
+    }
+    if let Some(mtu) = interface.get("mtu") {
+        let mut mapping = Mapping::new();
+        mapping.insert("mtu".into(), Value::String(mtu.clone()));
+        if let Some(mtu) = parse_wireguard_mtu(&mapping)? {
+            clean.insert("mtu".into(), Value::from(mtu));
+        }
+    }
+
+    let mut clean_peer = Mapping::new();
+    let endpoint = peer
+        .get("endpoint")
+        .context("The WireGuard file is missing its Endpoint.")?;
+    let (server, port) = parse_wireguard_endpoint(endpoint)?;
+    clean_peer.insert("server".into(), Value::String(server));
+    clean_peer.insert("port".into(), Value::from(port));
+    let public_key = peer
+        .get("publickey")
+        .context("The WireGuard file is missing its PublicKey.")?;
+    clean_peer.insert(
+        "public-key".into(),
+        Value::String(validate_wireguard_key(public_key)?),
+    );
+    if let Some(pre_shared_key) = peer.get("presharedkey") {
+        clean_peer.insert(
+            "pre-shared-key".into(),
+            Value::String(validate_wireguard_key(pre_shared_key)?),
+        );
+    }
+    let allowed_ips = if let Some(allowed_ips) = peer.get("allowedips") {
+        parse_wireguard_allowed_ips(&Value::String(allowed_ips.clone()))?
+    } else {
+        default_wireguard_allowed_ips(
+            &clean
+                .get(Value::String("ip".into()))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            &clean
+                .get(Value::String("ipv6".into()))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        )
+    };
+    clean_peer.insert(
+        "allowed-ips".into(),
+        Value::Sequence(allowed_ips.into_iter().map(Value::String).collect()),
+    );
+    if let Some(keepalive) = peer.get("persistentkeepalive") {
+        let mut mapping = Mapping::new();
+        mapping.insert(
+            "persistent-keepalive".into(),
+            Value::String(keepalive.clone()),
+        );
+        if let Some(keepalive) = parse_wireguard_keepalive(&mapping)? {
+            clean.insert("persistent-keepalive".into(), Value::from(keepalive));
+        }
+    }
+    clean.insert(
+        "peers".into(),
+        Value::Sequence(vec![Value::Mapping(clean_peer)]),
+    );
+    Ok(clean)
+}
+
+pub fn parse_wireguard_conf(input: &str, display_name: &str) -> Result<ParsedSource> {
+    let mapping = parse_wireguard_conf_mapping(input)?;
+    let config = parse_wireguard_mapping(&mapping)?;
+    let clean = config.into_mapping();
+    let name = sanitize_node_name(display_name, 0);
+    let first_peer = config
+        .peers
+        .first()
+        .context("A WireGuard peer is missing.")?;
+    let node = ParsedNode {
+        source_id: source_identity("wireguard", &name, &clean),
+        display_name: name,
+        protocol: "WireGuard".to_owned(),
+        server: first_peer.server.clone(),
+        port: first_peer.port,
+        secret_material: proxy_fingerprint(&mapping).unwrap_or_default(),
+        proxy: Value::Mapping(clean),
+    };
+    Ok(ParsedSource {
+        title: "Manual nodes".to_owned(),
+        source_host: None,
+        nodes: vec![node],
+        unsupported_count: 0,
+        notice_count: 0,
+        notices: vec![WIREGUARD_DNS_NOTICE.to_owned()],
+        allowance: Allowance::Unavailable,
+        fetch_summary: None,
     })
 }
 
@@ -1454,18 +2270,61 @@ fn source_identity(kind: &str, name: &str, clean: &Mapping) -> String {
             .map(|value| serde_json::to_string(value).unwrap_or_default())
             .unwrap_or_default()
     };
+    let wireguard_peers = if kind == "wireguard" {
+        clean
+            .get(Value::String("peers".into()))
+            .and_then(Value::as_sequence)
+            .map(|peers| {
+                peers
+                    .iter()
+                    .filter_map(Value::as_mapping)
+                    .map(|peer| {
+                        let peer_field = |key: &str| {
+                            peer.get(Value::String(key.into()))
+                                .map(|value| serde_json::to_string(value).unwrap_or_default())
+                                .unwrap_or_default()
+                        };
+                        format!(
+                            "{}:{}:{}:{}:{}",
+                            peer_field("server"),
+                            peer_field("port"),
+                            peer_field("public-key"),
+                            peer_field("allowed-ips"),
+                            peer_field("reserved"),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let mut digest = Sha256::new();
-    for part in [
-        kind,
-        name,
-        &field("server"),
-        &field("port"),
-        &field("sni"),
-        &field("servername"),
-        &field("network"),
-        &field("ws-opts"),
-        &field("grpc-opts"),
-    ] {
+    let parts: Vec<String> = if kind == "wireguard" {
+        vec![
+            kind.to_owned(),
+            name.to_owned(),
+            field("ip"),
+            field("ipv6"),
+            wireguard_peers,
+            field("persistent-keepalive"),
+            field("mtu"),
+        ]
+    } else {
+        vec![
+            kind.to_owned(),
+            name.to_owned(),
+            field("server"),
+            field("port"),
+            field("sni"),
+            field("servername"),
+            field("network"),
+            field("ws-opts"),
+            field("grpc-opts"),
+        ]
+    };
+    for part in parts {
         digest.update(part.as_bytes());
         digest.update([0]);
     }
@@ -2489,6 +3348,7 @@ mod tests {
             nodes,
             unsupported_count: 0,
             notice_count,
+            notices: Vec::new(),
             allowance,
             fetch_summary: None,
         }
@@ -2840,5 +3700,395 @@ mod tests {
             "this profile format is unsupported",
             "plain-text"
         ));
+    }
+
+    fn wg_key(byte: u8) -> String {
+        STANDARD.encode([byte; 32])
+    }
+
+    fn wireguard_flat_yaml(private_byte: u8, pre_shared_byte: u8) -> String {
+        format!(
+            "name: Fixture WG\n\
+             type: wireguard\n\
+             ip: 10.8.0.2\n\
+             ipv6: fd00:8::2\n\
+             private-key: {}\n\
+             server: 198.51.100.7\n\
+             port: 51820\n\
+             public-key: {}\n\
+             pre-shared-key: {}\n\
+             allowed-ips: ['10.0.0.0/8', '::/0']\n\
+             reserved: [1, 2, 3]\n\
+             persistent-keepalive: 25\n\
+             mtu: 1420\n\
+             udp: true\n",
+            wg_key(private_byte),
+            wg_key(2),
+            wg_key(pre_shared_byte)
+        )
+    }
+
+    fn parse_wireguard_mapping_from_yaml(yaml: &str) -> Result<Vec<ParsedNode>> {
+        let mapping: Mapping = serde_yaml_ng::from_str(yaml)?;
+        Ok(filter_and_sanitize_nodes(vec![mapping])?.0)
+    }
+
+    #[test]
+    fn wireguard_flat_entries_become_explicit_peers_with_supplied_allowed_ips() {
+        let nodes = parse_wireguard_mapping_from_yaml(&wireguard_flat_yaml(1, 3)).unwrap();
+        assert_eq!(nodes.len(), 1);
+        let node = &nodes[0];
+        assert_eq!(node.protocol, "WireGuard");
+        assert_eq!(node.server, "198.51.100.7");
+        assert_eq!(node.port, 51820);
+        let proxy = node.proxy.as_mapping().unwrap();
+        assert_eq!(proxy["type"].as_str(), Some("wireguard"));
+        assert_eq!(proxy["ip"].as_str(), Some("10.8.0.2/32"));
+        assert_eq!(proxy["ipv6"].as_str(), Some("fd00:8::2/128"));
+        assert_eq!(proxy["udp"].as_bool(), Some(true));
+        assert_eq!(proxy["persistent-keepalive"].as_u64(), Some(25));
+        assert_eq!(proxy["mtu"].as_u64(), Some(1420));
+        assert!(proxy.get(Value::String("server".into())).is_none());
+        let peers = proxy["peers"].as_sequence().unwrap();
+        assert_eq!(peers.len(), 1);
+        let peer = peers[0].as_mapping().unwrap();
+        assert_eq!(peer["server"].as_str(), Some("198.51.100.7"));
+        assert_eq!(peer["port"].as_u64(), Some(51820));
+        assert_eq!(peer["allowed-ips"][0].as_str(), Some("10.0.0.0/8"));
+        assert_eq!(peer["allowed-ips"][1].as_str(), Some("::/0"));
+        assert_eq!(peer["reserved"][2].as_u64(), Some(3));
+        assert_eq!(peer["pre-shared-key"].as_str(), Some(wg_key(3).as_str()));
+    }
+
+    #[test]
+    fn flat_wireguard_entries_default_to_the_configured_address_families() {
+        for (addresses, expected) in [
+            ("ip: 10.8.0.2\n", vec!["0.0.0.0/0"]),
+            ("ipv6: fd00:8::2\n", vec!["::/0"]),
+            ("ip: 10.8.0.2\nipv6: fd00:8::2\n", vec!["0.0.0.0/0", "::/0"]),
+        ] {
+            let yaml = format!(
+                "name: Catch all\ntype: wireguard\n{addresses}private-key: {}\nserver: 198.51.100.7\nport: 51820\npublic-key: {}\n",
+                wg_key(1),
+                wg_key(2)
+            );
+            let nodes = parse_wireguard_mapping_from_yaml(&yaml).unwrap();
+            let peer = nodes[0].proxy["peers"][0].as_mapping().unwrap();
+            let allowed: Vec<&str> = peer["allowed-ips"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(allowed, expected);
+        }
+    }
+
+    #[test]
+    fn explicit_wireguard_peers_preserve_routes_and_bracketed_ipv6_endpoints() {
+        let yaml = format!(
+            concat!(
+                "name: Multi peer\n",
+                "type: wireguard\n",
+                "ip: 10.8.0.2\n",
+                "private-key: {}\n",
+                "peers:\n",
+                "  - server: '[2001:db8::7]'\n",
+                "    port: 51820\n",
+                "    public-key: {}\n",
+                "    allowed-ips: ['10.0.0.0/8']\n",
+                "  - server: 198.51.100.8\n",
+                "    port: '51821'\n",
+                "    public-key: {}\n",
+                "    pre-shared-key: {}\n",
+                "    reserved: U4An\n",
+                "    allowed-ips: ['0.0.0.0/0', '::/0']\n",
+            ),
+            wg_key(1),
+            wg_key(2),
+            wg_key(3),
+            wg_key(4)
+        );
+        let nodes = parse_wireguard_mapping_from_yaml(&yaml).unwrap();
+        let peers = nodes[0].proxy["peers"].as_sequence().unwrap();
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[0]["server"].as_str(), Some("2001:db8::7"));
+        assert_eq!(peers[0]["allowed-ips"][0].as_str(), Some("10.0.0.0/8"));
+        assert_eq!(peers[1]["server"].as_str(), Some("198.51.100.8"));
+        assert_eq!(peers[1]["port"].as_u64(), Some(51821));
+        assert_eq!(peers[1]["reserved"][0].as_u64(), Some(0x53));
+        assert_eq!(peers[1]["allowed-ips"][1].as_str(), Some("::/0"));
+    }
+
+    #[test]
+    fn mixed_subscriptions_keep_wireguard_and_existing_protocols() {
+        let mut wireguard: Mapping = serde_yaml_ng::from_str(&wireguard_flat_yaml(1, 3)).unwrap();
+        wireguard.insert("name".into(), Value::String("WG".into()));
+        let mut trojan = Mapping::new();
+        trojan.insert("name".into(), Value::String("Trojan".into()));
+        trojan.insert("type".into(), Value::String("trojan".into()));
+        trojan.insert("server".into(), Value::String("trojan.invalid".into()));
+        trojan.insert("port".into(), Value::from(443));
+        trojan.insert("password".into(), Value::String("fixture".into()));
+        let mut unsupported = Mapping::new();
+        unsupported.insert("name".into(), Value::String("Hysteria".into()));
+        unsupported.insert("type".into(), Value::String("hysteria2".into()));
+        let (nodes, _, skipped) =
+            filter_and_sanitize_nodes(vec![wireguard, trojan, unsupported]).unwrap();
+        assert_eq!(skipped, 1);
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|node| node.protocol.as_str())
+                .collect::<Vec<_>>(),
+            ["WireGuard", "Trojan"]
+        );
+    }
+
+    #[test]
+    fn malformed_wireguard_profiles_and_behavior_options_are_rejected() {
+        let valid_private = wg_key(1);
+        let valid_public = wg_key(2);
+        let cases = [
+            format!(
+                "type: wireguard\nip: 10.8.0.2\nserver: 198.51.100.7\nport: 51820\npublic-key: {valid_public}\n"
+            ),
+            format!(
+                "type: wireguard\nip: 10.8.0.2\nprivate-key: not-base64\nserver: 198.51.100.7\nport: 51820\npublic-key: {valid_public}\n"
+            ),
+            format!(
+                "type: wireguard\nip: fd00::2\nprivate-key: {valid_private}\nserver: 198.51.100.7\nport: 51820\npublic-key: {valid_public}\n"
+            ),
+            format!(
+                "type: wireguard\nip: 10.8.0.2\nprivate-key: {valid_private}\nserver: 198.51.100.7\nport: 70000\npublic-key: {valid_public}\n"
+            ),
+            format!(
+                "type: wireguard\nip: 10.8.0.2\nprivate-key: {valid_private}\nserver: 198.51.100.7\nport: 51820\npublic-key: {valid_public}\nallowed-ips: ['10.0.0.0/33']\n"
+            ),
+            format!(
+                "type: wireguard\nip: 10.8.0.2\nprivate-key: {valid_private}\nserver: 198.51.100.7\nport: 51820\npublic-key: {valid_public}\nreserved: [1, 2]\n"
+            ),
+            format!(
+                "type: wireguard\nip: 10.8.0.2\nprivate-key: {valid_private}\nserver: 198.51.100.7\nport: 51820\npublic-key: {valid_public}\ndialer-proxy: ss1\n"
+            ),
+            format!(
+                "type: wireguard\nip: 10.8.0.2\nprivate-key: {valid_private}\nserver: 198.51.100.7\nport: 51820\npublic-key: {valid_public}\namnezia-wg-option:\n  jc: 5\n"
+            ),
+            format!(
+                "type: wireguard\nip: 10.8.0.2\nprivate-key: {valid_private}\nserver: 198.51.100.7\nport: 51820\npublic-key: {valid_public}\nremote-dns-resolve: true\ndns: [1.1.1.1]\n"
+            ),
+            format!(
+                "type: wireguard\nip: 10.8.0.2\nprivate-key: {valid_private}\nserver: 198.51.100.7\nport: 51820\npublic-key: {valid_public}\nip-stack:\n  mode: gvisor\n"
+            ),
+            format!(
+                "type: wireguard\nip: 10.8.0.2\nprivate-key: {valid_private}\npeers:\n  - server: 198.51.100.7\n    port: 51820\n    public-key: {valid_public}\n"
+            ),
+            format!(
+                "type: wireguard\nip: 10.8.0.2\nprivate-key: {valid_private}\npeers:\n  - server: bad host\n    port: 51820\n    public-key: {valid_public}\n    allowed-ips: ['0.0.0.0/0']\n"
+            ),
+        ];
+        for yaml in cases {
+            let mapping: Mapping = serde_yaml_ng::from_str(&yaml).unwrap();
+            assert!(
+                filter_and_sanitize_nodes(vec![mapping]).is_err(),
+                "profile should be rejected: {yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn wireguard_errors_do_not_echo_keys_endpoints_or_reserved_values() {
+        let private = wg_key(9);
+        let public = wg_key(8);
+        let yaml = format!(
+            "name: Bad\n\
+             type: wireguard\n\
+             ip: 10.8.0.2\n\
+             private-key: {private}\n\
+             server: 198.51.100.7\n\
+             port: 51820\n\
+             public-key: {public}\n\
+             reserved: [1, 2]\n\
+             unsupported-endpoint: fixture-secret-endpoint\n"
+        );
+        let mapping: Mapping = serde_yaml_ng::from_str(&yaml).unwrap();
+        let error = parse_wireguard_mapping(&mapping).unwrap_err().to_string();
+        assert!(!error.contains(&private));
+        assert!(!error.contains(&public));
+        assert!(!error.contains("fixture-secret-endpoint"));
+        assert!(filter_and_sanitize_nodes(vec![mapping]).is_err());
+    }
+
+    #[test]
+    fn local_wireguard_conf_imports_one_interface_and_one_peer() {
+        let conf = format!(
+            "[Interface]\n\
+             PrivateKey = {}\n\
+             Address = 10.8.0.2/32, fd00:8::2/128\n\
+             DNS = 1.1.1.1, 8.8.8.8\n\
+             ListenPort = 51820\n\
+             MTU = 1380\n\
+             \n\
+             [Peer]\n\
+             PublicKey = {}\n\
+             PresharedKey = {}\n\
+             AllowedIPs = 10.0.0.0/8, ::/0\n\
+             Endpoint = [2001:db8::7]:51820\n\
+             PersistentKeepalive = 25\n",
+            wg_key(1),
+            wg_key(2),
+            wg_key(3)
+        );
+        let source = parse_wireguard_conf(&conf, "Office tunnel").unwrap();
+        assert_eq!(source.title, "Manual nodes");
+        assert_eq!(source.notices, vec![WIREGUARD_DNS_NOTICE.to_owned()]);
+        let node = &source.nodes[0];
+        assert_eq!(node.display_name, "Office tunnel");
+        assert_eq!(node.protocol, "WireGuard");
+        let proxy = node.proxy.as_mapping().unwrap();
+        assert_eq!(proxy["ip"].as_str(), Some("10.8.0.2/32"));
+        assert_eq!(proxy["ipv6"].as_str(), Some("fd00:8::2/128"));
+        assert_eq!(proxy["mtu"].as_u64(), Some(1380));
+        assert_eq!(proxy["persistent-keepalive"].as_u64(), Some(25));
+        let peer = proxy["peers"][0].as_mapping().unwrap();
+        assert_eq!(peer["server"].as_str(), Some("2001:db8::7"));
+        assert_eq!(peer["port"].as_u64(), Some(51820));
+        assert_eq!(peer["allowed-ips"][0].as_str(), Some("10.0.0.0/8"));
+        assert_eq!(peer["allowed-ips"][1].as_str(), Some("::/0"));
+    }
+
+    #[test]
+    fn wireguard_previews_never_serialize_keys_endpoints_or_raw_profiles() {
+        let private = wg_key(11);
+        let public = wg_key(12);
+        let conf = format!(
+            "[Interface]\nPrivateKey = {private}\nAddress = 10.8.0.2\n\n[Peer]\nPublicKey = {public}\nAllowedIPs = 10.0.0.0/8\nEndpoint = 198.51.100.7:51820\n"
+        );
+        let source = parse_wireguard_conf(&conf, "Office tunnel").unwrap();
+        let preview = source.preview("preview".into(), SourceType::Manual);
+        let serialized = serde_json::to_string(&preview).unwrap();
+        assert!(serialized.contains("Office tunnel"));
+        assert!(serialized.contains("WireGuard"));
+        assert!(!serialized.contains(&private));
+        assert!(!serialized.contains(&public));
+        assert!(!serialized.contains("198.51.100.7"));
+        assert!(!serialized.contains("PrivateKey"));
+    }
+
+    #[test]
+    fn local_wireguard_conf_defaults_missing_allowed_ips_to_the_tunnel_family() {
+        let conf = format!(
+            "[Interface]\nPrivateKey = {}\nAddress = 10.8.0.2\n\n[Peer]\nPublicKey = {}\nEndpoint = 198.51.100.7:51820\n",
+            wg_key(1),
+            wg_key(2)
+        );
+        let source = parse_wireguard_conf(&conf, "Fixture").unwrap();
+        let peer = source.nodes[0].proxy["peers"][0].as_mapping().unwrap();
+        assert_eq!(peer["allowed-ips"][0].as_str(), Some("0.0.0.0/0"));
+    }
+
+    #[test]
+    fn local_wireguard_conf_rejects_hooks_duplicates_multiple_peers_and_unknown_directives() {
+        let private = wg_key(7);
+        let public = wg_key(6);
+        let cases = [
+            format!(
+                "[Interface]\nPrivateKey = {private}\nAddress = 10.8.0.2\nPostUp = fixture-secret-hook\n\n[Peer]\nPublicKey = {public}\nEndpoint = 198.51.100.7:51820\n"
+            ),
+            format!(
+                "[Interface]\nPrivateKey = {private}\nPrivateKey = {private}\nAddress = 10.8.0.2\n\n[Peer]\nPublicKey = {public}\nEndpoint = 198.51.100.7:51820\n"
+            ),
+            format!(
+                "[Interface]\nPrivateKey = {private}\nAddress = 10.8.0.2\n\n[Peer]\nPublicKey = {public}\nEndpoint = 198.51.100.7:51820\n\n[Peer]\nPublicKey = {public}\nEndpoint = 198.51.100.7:51821\n"
+            ),
+            format!(
+                "[Interface]\nPrivateKey = {private}\nAddress = 10.8.0.2\nTable = off\n\n[Peer]\nPublicKey = {public}\nEndpoint = 198.51.100.7:51820\n"
+            ),
+            format!(
+                "[Interface]\nPrivateKey = {private}\nAddress = 10.8.0.2, 10.8.0.3\n\n[Peer]\nPublicKey = {public}\nEndpoint = 198.51.100.7:51820\n"
+            ),
+            format!(
+                "[Interface]\nPrivateKey = {private}\nAddress = 10.8.0.2\n\n[Peer]\nPublicKey = {public}\nEndpoint = 2001:db8::7:51820\n"
+            ),
+            format!(
+                "[Interface]\nPrivateKey = {private}\nAddress = 10.8.0.2\n\n[Other]\nFixture = value\n"
+            ),
+        ];
+        for conf in cases {
+            let error = parse_wireguard_conf(&conf, "Fixture").unwrap_err();
+            assert!(!error.to_string().contains("fixture-secret-hook"));
+            assert!(!error.to_string().contains(&private));
+            assert!(!error.to_string().contains(&public));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the bundled Mihomo executable"]
+    fn stock_mihomo_accepts_wireguard_rule_and_global_configs() {
+        let conf = format!(
+            "[Interface]\nPrivateKey = {}\nAddress = 10.8.0.2/32, fd00:8::2/128\nMTU = 1380\n\n[Peer]\nPublicKey = {}\nAllowedIPs = 10.0.0.0/8, ::/0\nEndpoint = [2001:db8::7]:51820\nPersistentKeepalive = 25\n",
+            wg_key(1),
+            wg_key(2)
+        );
+        let source = parse_wireguard_conf(&conf, "WireGuard fixture").unwrap();
+        let node = source.nodes.into_iter().next().unwrap();
+        let (mut state, secrets) = app_state_with(&node);
+        let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join(crate::paths::CORE_FILE_NAME);
+        let scratch = tempfile::tempdir().unwrap();
+        let controller = ControllerConfig {
+            port: 19197,
+            secret: "fixture-secret".into(),
+            dns_port: 19198,
+        };
+        let rule =
+            build_runtime_yaml(&state, &secrets, &state.selection, &controller, true).unwrap();
+        crate::rules::validate_with_core(&core, scratch.path(), &rule.yaml).unwrap();
+        assert!(rule.yaml.contains("type: wireguard"));
+        assert!(rule.yaml.contains("allowed-ips:"));
+
+        state.selection = Selection {
+            mode: Mode::Global,
+            ruleset_id: None,
+            global_node_id: Some(state.nodes[0].id.clone()),
+        };
+        let global =
+            build_runtime_yaml(&state, &secrets, &state.selection, &controller, true).unwrap();
+        crate::rules::validate_with_core(&core, scratch.path(), &global.yaml).unwrap();
+        assert!(global.yaml.contains("mode: global"));
+    }
+
+    #[test]
+    fn wireguard_credential_rotation_keeps_references_and_invalidates_latency() {
+        let old = parse_wireguard_mapping_from_yaml(&wireguard_flat_yaml(1, 3)).unwrap();
+        let rotated = parse_wireguard_mapping_from_yaml(&wireguard_flat_yaml(9, 8)).unwrap();
+        assert_eq!(old[0].source_id, rotated[0].source_id);
+        assert_eq!(
+            stable_node_id("service", &old[0].source_id),
+            stable_node_id("service", &rotated[0].source_id)
+        );
+        assert_ne!(old[0].proxy, rotated[0].proxy);
+        let node = NodeView {
+            id: stable_node_id("service", &old[0].source_id),
+            service_id: "service".into(),
+            service_title: "Manual nodes".into(),
+            display_name: old[0].display_name.clone(),
+            protocol: old[0].protocol.clone(),
+            missing: false,
+            omitted_once: false,
+            core_name: node_core_name(&stable_node_id("service", &old[0].source_id)),
+            latency_ms: None,
+            latency_measured_at_ms: None,
+        };
+        let old_fingerprint =
+            crate::rules::node_definition_fingerprint(&node, &old[0].proxy).unwrap();
+        let new_fingerprint =
+            crate::rules::node_definition_fingerprint(&node, &rotated[0].proxy).unwrap();
+        assert_ne!(old_fingerprint, new_fingerprint);
+        assert_ne!(
+            old_fingerprint, new_fingerprint,
+            "a stored latency fingerprint from the old credential must no longer match"
+        );
     }
 }

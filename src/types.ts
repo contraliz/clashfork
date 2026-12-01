@@ -128,6 +128,7 @@ export interface RuntimeView {
   activeSummary: string | null
   competingTunnel: boolean
   pendingReconnectServices: string[]
+  recoveryPending: boolean
 }
 
 export interface AppState {
@@ -164,6 +165,7 @@ export interface ImportPreview {
   nodeCount: number
   unsupportedCount: number
   noticeCount: number
+  notices: string[]
   allowance: Allowance
   stale: boolean
   nodes: PreviewNode[]

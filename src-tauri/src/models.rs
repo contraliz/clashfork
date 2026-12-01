@@ -295,6 +295,9 @@ pub struct RuntimeView {
     pub competing_tunnel: bool,
     #[serde(default)]
     pub pending_reconnect_services: Vec<String>,
+    /// A previous service-owned session exists but is not yet verified or cleaned up.
+    #[serde(default)]
+    pub recovery_pending: bool,
 }
 
 impl Default for RuntimeView {
@@ -311,6 +314,7 @@ impl Default for RuntimeView {
             active_summary: None,
             competing_tunnel: false,
             pending_reconnect_services: Vec::new(),
+            recovery_pending: false,
         }
     }
 }
@@ -339,6 +343,8 @@ pub struct ImportPreview {
     pub node_count: usize,
     pub unsupported_count: usize,
     pub notice_count: usize,
+    #[serde(default)]
+    pub notices: Vec<String>,
     pub allowance: Allowance,
     pub stale: bool,
     pub nodes: Vec<PreviewNode>,
@@ -372,6 +378,17 @@ pub struct ParsedNode {
 pub struct StoredSession {
     pub token: String,
     pub generation: u64,
+    /// Controller coordinates are app-owned but must survive an app restart so an
+    /// adopted core can still be verified and reloaded through Mihomo's local API.
+    #[serde(default)]
+    pub controller_port: Option<u16>,
+    #[serde(default)]
+    pub controller_secret: Option<String>,
+    #[serde(default)]
+    pub dns_port: Option<u16>,
+    /// SHA-256 of the YAML last staged into the running core.
+    #[serde(default)]
+    pub runtime_fingerprint: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -452,6 +469,44 @@ pub struct LiveRates {
     pub proxy_download_rate: u64,
     pub proxy_upload_rate: u64,
     pub sampled_at: i64,
+}
+
+#[cfg(test)]
+mod stored_session_tests {
+    use super::StoredSession;
+
+    #[test]
+    fn older_saved_sessions_still_load_without_controller_metadata() {
+        let session: StoredSession =
+            serde_json::from_str(r#"{"token":"fixture","generation":7}"#).unwrap();
+        assert_eq!(session.token, "fixture");
+        assert_eq!(session.generation, 7);
+        assert_eq!(session.controller_port, None);
+        assert_eq!(session.controller_secret, None);
+        assert_eq!(session.dns_port, None);
+        assert_eq!(session.runtime_fingerprint, None);
+    }
+
+    #[test]
+    fn saved_sessions_can_record_the_controller_and_runtime_fingerprint() {
+        let session = StoredSession {
+            token: "fixture".into(),
+            generation: 8,
+            controller_port: Some(19197),
+            controller_secret: Some("controller-secret".into()),
+            dns_port: Some(19198),
+            runtime_fingerprint: Some("runtime-hash".into()),
+        };
+        let decoded: StoredSession =
+            serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
+        assert_eq!(decoded.controller_port, Some(19197));
+        assert_eq!(
+            decoded.controller_secret.as_deref(),
+            Some("controller-secret")
+        );
+        assert_eq!(decoded.dns_port, Some(19198));
+        assert_eq!(decoded.runtime_fingerprint.as_deref(), Some("runtime-hash"));
+    }
 }
 
 #[cfg(test)]

@@ -13,8 +13,8 @@ use tokio::sync::RwLock;
 mod windows_identity;
 
 use crate::{
-    AuthenticatedRequest, AuthenticatedSessionRequest, IPC_AUTH_EXPECT, IPC_PATH, IpcCommand,
-    MIN_REQUIRED_SERVICE_REVISION, MacosProxyConfig, OwnerCredentials, OwnerSessionProof, ProtocolInfo,
+    AdoptClashRequest, AdoptClashResult, AuthenticatedRequest, AuthenticatedSessionRequest, IPC_AUTH_EXPECT, IPC_PATH,
+    IpcCommand, MIN_REQUIRED_SERVICE_REVISION, MacosProxyConfig, OwnerCredentials, OwnerSessionProof, ProtocolInfo,
     ProtocolVersion, ProxyApplyOutcome, RuntimeBundle, RuntimeFileOutcome, RuntimeFileRequest, ServiceStatusSnapshot,
     StageRuntimeOutcome, StartClashRequest, StartClashResult, WriterConfig,
     core::structure::{JsonConvert, Response},
@@ -206,6 +206,37 @@ pub async fn stop_clash(credentials: &OwnerCredentials, session: &OwnerSessionPr
         IpcCommand::StopClash,
         credentials,
         Some(session),
+        (),
+        Some(LIFECYCLE_TIMEOUT),
+    )
+    .await
+}
+
+/// Re-leases the already running core owned by `credentials` to `body`'s token.
+/// Requires [`ProtocolInfo::supports_session_adoption`].
+pub async fn adopt_clash(
+    credentials: &OwnerCredentials,
+    body: &AdoptClashRequest,
+) -> Result<Response<AdoptClashResult>> {
+    protected_call(
+        Verb::Post,
+        IpcCommand::AdoptClash,
+        credentials,
+        None,
+        body.clone(),
+        Some(LIFECYCLE_TIMEOUT),
+    )
+    .await
+}
+
+/// Stops the active core owned by `credentials` without requiring its session proof.
+/// This is the bounded recovery fallback when a previous session cannot be adopted.
+pub async fn force_stop_clash(credentials: &OwnerCredentials) -> Result<Response<()>> {
+    protected_call(
+        Verb::Delete,
+        IpcCommand::ForceStopClash,
+        credentials,
+        None,
         (),
         Some(LIFECYCLE_TIMEOUT),
     )

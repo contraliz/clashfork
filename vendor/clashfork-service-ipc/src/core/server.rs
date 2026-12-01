@@ -2,8 +2,9 @@ use crate::core::auth::{
     AuthenticatedOwner, ServiceError, authenticate_owner, hash_session_token, ipc_request_context_to_auth_context,
 };
 use crate::core::desired::{
-    ActiveOwnerState, clear_active_owner, commit_active_owner_session, load_active_owner, persist_owner_core_started,
-    persist_owner_core_stopped, persist_owner_core_stopped_by_key, persist_owner_writer_config,
+    ActiveOwnerState, clear_active_owner, commit_active_owner_session, load_active_owner, load_owner_desired_state,
+    persist_owner_core_started, persist_owner_core_stopped, persist_owner_core_stopped_by_key,
+    persist_owner_writer_config,
 };
 use crate::core::legacy_cleanup::cleanup_legacy_owner_files;
 use crate::core::logger::{LOG_RING, flush_writer, set_or_update_writer};
@@ -17,9 +18,10 @@ use crate::core::{
     apply_proxy, apply_proxy_or_direct, clear_proxy, clear_proxy_waiting_for_network, validate_proxy_config,
 };
 use crate::{
-    AuthenticatedRequest, AuthenticatedSessionRequest, IpcCommand, MIN_SUPPORTED_CLIENT_REVISION, MacosProxyConfig,
-    OwnerSessionHandle, ProtocolInfo, ProtocolVersion, ProxyApplyOutcome, RuntimeBundle, RuntimeFileRequest,
-    SERVICE_PROTOCOL_HEADER, StartClashRequest, StartClashResult, WriterConfig,
+    AdoptClashRequest, AdoptClashResult, AuthenticatedRequest, AuthenticatedSessionRequest, IpcCommand,
+    MIN_SUPPORTED_CLIENT_REVISION, MacosProxyConfig, OwnerSessionHandle, ProtocolInfo, ProtocolVersion,
+    ProxyApplyOutcome, RuntimeBundle, RuntimeFileRequest, SERVICE_PROTOCOL_HEADER, StartClashRequest, StartClashResult,
+    WriterConfig,
 };
 use anyhow::{Context as _, Result as AnyResult, anyhow};
 use http::StatusCode;
@@ -256,6 +258,17 @@ async fn clear_proxy_with_direct_compensation() -> std::result::Result<(), Servi
         ),
     };
     Err(ServiceError::proxy_clear_failed(message))
+}
+
+/// Removes the ephemeral owner runtime after its core has stopped.
+async fn remove_owner_runtime(owner: &AuthenticatedOwner) -> std::io::Result<()> {
+    let paths = service_paths()?;
+    let runtime = paths.for_owner(&owner.identity).runtime_dir();
+    match tokio::fs::remove_dir_all(&runtime).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 async fn rollback_started_owner(owner: &AuthenticatedOwner, handler_deadline: Instant) -> AnyResult<()> {
@@ -722,6 +735,43 @@ fn create_ipc_router() -> Result<Router> {
                 proxy_outcome,
             })
         })
+        .post(IpcCommand::AdoptClash.as_ref(), |ctx| async move {
+            trace!("Received AdoptClash command");
+            let (request, owner) = match authenticate_request::<AuthenticatedRequest<AdoptClashRequest>>(&ctx) {
+                ControlFlow::Continue(authenticated) => authenticated,
+                ControlFlow::Break(response) => return response,
+            };
+            if hash_session_token(&request.payload.proposed_session_token).is_err() {
+                return bad_request("Invalid proposed owner session token");
+            }
+            let _lifecycle_guard = match enter_owner_lifecycle(&owner, OwnerLifecycleGate::ActiveOwner).await {
+                ControlFlow::Continue(guard) => guard,
+                ControlFlow::Break(response) => return response,
+            };
+            let desired = match load_owner_desired_state(&owner.key).await {
+                Ok(desired) => desired,
+                Err(error) => {
+                    return service_unavailable(format!("Failed to load the owner desired state: {error:#}"));
+                }
+            };
+            if !desired.core_should_be_running || CORE_MANAGER.lock().await.running_core_config().await.is_none() {
+                return service_error(ServiceError::core_not_running());
+            }
+            match commit_active_owner_session(&owner, &request.payload.proposed_session_token).await {
+                Ok(active) => {
+                    info!(
+                        generation = active.generation,
+                        "Re-leased the running core to a new owner session"
+                    );
+                    ok_json(AdoptClashResult {
+                        session: OwnerSessionHandle {
+                            generation: active.generation,
+                        },
+                    })
+                }
+                Err(error) => service_unavailable(format!("Failed to renew the owner session: {error:#}")),
+            }
+        })
         .get(IpcCommand::GetClashLogs.as_ref(), |ctx| async move {
             trace!("Received GetClashLogs command");
             let (_request, owner) = match authenticate_request::<AuthenticatedRequest<()>>(&ctx) {
@@ -786,15 +836,58 @@ fn create_ipc_router() -> Result<Router> {
             }
             // Clashfork runtime YAML contains node credentials. It is ephemeral and must not
             // remain on disk after the owner disconnects.
-            if let Ok(paths) = service_paths() {
-                let runtime = paths.for_owner(&owner.identity).runtime_dir();
-                if let Err(error) = tokio::fs::remove_dir_all(&runtime).await
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    tracing::warn!(runtime = ?runtime, %error, "Failed to remove owner runtime after stop");
-                }
+            if let Err(error) = remove_owner_runtime(&owner).await {
+                tracing::warn!(%error, "Failed to remove the owner runtime after stop");
             }
             ok_empty("Core stopped successfully")
+        })
+        .delete(IpcCommand::ForceStopClash.as_ref(), |ctx| async move {
+            let handler_deadline = Instant::now() + IPC_HANDLER_TIMEOUT;
+            trace!("Received ForceStopClash command");
+            let (_request, owner) = match authenticate_request::<AuthenticatedRequest<()>>(&ctx) {
+                ControlFlow::Continue(authenticated) => authenticated,
+                ControlFlow::Break(response) => return response,
+            };
+            let _lifecycle_guard = match enter_owner_lifecycle(&owner, OwnerLifecycleGate::Unchecked).await {
+                ControlFlow::Continue(guard) => guard,
+                ControlFlow::Break(response) => return response,
+            };
+            let active_owner = match load_active_owner().await {
+                Ok(active) => active,
+                Err(error) => {
+                    return service_unavailable(format!("Failed to load the active owner: {error:#}"));
+                }
+            };
+            if let Some(active) = active_owner.as_ref()
+                && active.owner_key != owner.key
+            {
+                return service_error(ServiceError::new(
+                    crate::ServiceErrorCode::UnauthorizedOwner,
+                    "another owner controls the active session",
+                ));
+            }
+            if let Err(error) = clear_proxy_with_direct_compensation().await {
+                return service_error(error);
+            }
+            let kill_by = sigkill_deadline(handler_deadline, STOP_RESERVE);
+            if let Err(error) = CORE_MANAGER.lock().await.stop_core_by(kill_by).await {
+                return service_unavailable(format!("Failed to stop the previous core: {error}"));
+            }
+            if let Some(active) = active_owner.as_ref()
+                && let Err(error) = persist_owner_core_stopped_by_key(&active.owner_key).await
+            {
+                set_core_lifecycle_state(ServiceLifecycleState::Fatal);
+                return service_unavailable(format!("Failed to persist the previous owner stopped state: {error}"));
+            }
+            if let Err(error) = clear_active_owner().await {
+                set_core_lifecycle_state(ServiceLifecycleState::Fatal);
+                return service_unavailable(format!("Failed to clear the previous active owner: {error}"));
+            }
+            if let Err(error) = remove_owner_runtime(&owner).await {
+                tracing::warn!(%error, "Failed to remove the owner runtime after force stop");
+            }
+            info!("Previous owner core stopped by an owner-scoped recovery request");
+            ok_empty("Previous core stopped")
         })
         .put(IpcCommand::StageRuntime.as_ref(), |ctx| async move {
             trace!("Received StageRuntime command");

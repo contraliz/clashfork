@@ -3,6 +3,7 @@ mod controller;
 mod diagnostics;
 mod export;
 mod history;
+mod import;
 mod models;
 mod network;
 mod paths;
@@ -48,6 +49,7 @@ pub fn run() {
             commands::preview_import,
             commands::cancel_import,
             commands::confirm_import,
+            commands::import_wireguard_file,
             commands::refresh_service,
             commands::test_node,
             commands::test_all_nodes,

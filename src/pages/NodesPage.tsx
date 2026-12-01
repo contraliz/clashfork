@@ -199,6 +199,21 @@ export function NodesPage({ snapshot, onSnapshot, onError }: Props) {
     }
   }
 
+  const importWireguardFile = async () => {
+    setBusy('wireguard-file')
+    try {
+      const next = await api.importWireguardFile()
+      if (!next) return
+      setPreview(next)
+      setTitle('Manual nodes')
+      setAddOpen(true)
+    } catch (error) {
+      onError(error)
+    } finally {
+      setBusy(null)
+    }
+  }
+
   const confirm = async () => {
     if (!preview) return
     setBusy('confirm')
@@ -444,6 +459,15 @@ export function NodesPage({ snapshot, onSnapshot, onError }: Props) {
             >
               Test all nodes
             </Button>
+            <Button
+              variant="secondary"
+              icon="upload"
+              busy={busy === 'wireguard-file'}
+              onClick={() => void importWireguardFile()}
+              title="Import a single-peer WireGuard .conf file. Clashfork manages DNS."
+            >
+              Import WireGuard file
+            </Button>
             <Button variant="primary" icon="plus" onClick={() => setAddOpen(true)}>
               Add Nodes
             </Button>
@@ -502,7 +526,7 @@ export function NodesPage({ snapshot, onSnapshot, onError }: Props) {
         <Panel>
           <EmptyState
             title="No nodes yet"
-            description="Add an HTTPS Clash/Mihomo subscription or an individual share link. Only node definitions and provider metadata are imported."
+            description="Add an HTTPS Clash/Mihomo subscription, an individual share link, or a single-peer WireGuard .conf file. Only node definitions and provider metadata are imported."
             action={
               <Button variant="primary" icon="plus" onClick={() => setAddOpen(true)}>
                 Add Nodes
@@ -714,7 +738,7 @@ export function NodesPage({ snapshot, onSnapshot, onError }: Props) {
           description={
             preview
               ? 'Only supported nodes and provider metadata will be imported. Credentials are encrypted for your Windows user.'
-              : 'Paste an HTTPS Clash/Mihomo subscription or a Trojan, Shadowsocks, VMess, or VLESS share link.'
+              : 'Paste an HTTPS Clash/Mihomo subscription or a Trojan, Shadowsocks, VMess, or VLESS share link. WireGuard .conf files are imported from the Nodes header.'
           }
           onClose={closeAdd}
           wide={Boolean(preview)}
@@ -737,7 +761,7 @@ export function NodesPage({ snapshot, onSnapshot, onError }: Props) {
           }
         >
           {!preview ? (
-            <Field label="Subscription URL or share link" hint="HTTPS only. URLs are stored with DPAPI and are never shown in lists or diagnostics.">
+            <Field label="Subscription URL or share link" hint="HTTPS only. URLs are stored with DPAPI and are never shown in lists or diagnostics. WireGuard share links, multi-peer .conf files, and profile export are not supported.">
               <textarea
                 data-autofocus
                 className="source-input"
@@ -779,6 +803,13 @@ export function NodesPage({ snapshot, onSnapshot, onError }: Props) {
                   </tbody>
                 </table>
               </div>
+              {preview.notices.length > 0 ? (
+                <ul className="preview-notices">
+                  {preview.notices.map((notice) => (
+                    <li key={notice}>{notice}</li>
+                  ))}
+                </ul>
+              ) : null}
               <p className="field-hint">
                 This imports nodes and service information. Routing rules are managed locally in Rulesets.
               </p>

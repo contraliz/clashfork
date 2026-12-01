@@ -4,7 +4,7 @@ Clashfork is a Windows 11 desktop client for [Mihomo](https://github.com/MetaCub
 
 ## Connect
 
-1. Open **Nodes → Add Nodes**, paste a subscription or supported node link, and review the import preview. Refresh a service to update its nodes and provider-reported allowance.
+1. Open **Nodes → Add Nodes**, paste a subscription or supported node link, and review the import preview. WireGuard entries in Clash/Mihomo subscriptions are supported. Use **Import WireGuard file** for a single-peer UTF-8 `.conf`; see [WireGuard nodes](docs/wireguard.md) for supported fields, ignored DNS/ListenPort settings, and limits. Refresh a service to update its nodes and provider-reported allowance.
 2. Use **Rulesets** to create ordered rules with their own conditions and destinations, including Direct, Block, or a local node for **Everything else**.
 3. On the **Dashboard**, choose a ruleset in Rule mode or a node in Global mode. Turn the VPN on. Both modes use TUN. Closing the window keeps Clashfork in the tray; use **Quit Clashfork** in the tray to stop the VPN and exit.
 4. Switch rulesets on the Dashboard while connected to apply a new routing policy. The VPN stays on when the change succeeds.
@@ -20,19 +20,28 @@ npm ci
 npm run build
 ```
 
-The build stages the pinned, checksum-verified Mihomo executable and builds the three Clashfork service binaries before Tauri packages the installer. The expected artifact for version 1.0.13 is `target/release/bundle/nsis/Clashfork_1.0.13_x64-setup.exe`. Installing the bundle requires administrator access to register the fork-owned TUN service.
+The build stages the pinned, checksum-verified Mihomo executable and builds the three Clashfork service binaries before Tauri packages the installer. The expected artifact for version 1.0.14 is `target/release/bundle/nsis/Clashfork_1.0.14_x64-setup.exe`. Installing the bundle requires administrator access to register the fork-owned TUN service.
 
 ## Data and security boundaries
 
-- App data lives in `%LOCALAPPDATA%\Clashfork`. Subscription URLs and node credentials are stored
-  only in `secrets.dat`, encrypted with current-user Windows DPAPI and created with a current-user
-  ACL. They are never returned to the renderer or written to diagnostics.
+- App data lives in `%LOCALAPPDATA%\Clashfork`. Subscription URLs and node credentials, including
+  WireGuard private/preshared keys and raw profiles, are stored only in `secrets.dat`, encrypted
+  with current-user Windows DPAPI and created with a current-user ACL. They are never returned to
+  the renderer or written to diagnostics. Local WireGuard file paths are not retained.
 - The generated runtime contains only app-owned nodes, an app-owned `GLOBAL` group, fixed
   app-generated rules, DNS, and TUN settings. Remote profile rules, groups, DNS, scripts,
   controllers, ports, and providers are ignored. Only supported node definitions are imported.
 - `find-process-mode: always` is set even when no process rules exist. The TUN adapter is
   `ClashforkTUN`; TUN owns normal IPv4/IPv6 Internet routing, DNS is hijacked, and its route
-  exclusions are loopback, link-local, and private LAN ranges.
+  exclusions are loopback, link-local, and private LAN ranges. WireGuard outbounds run through the
+  bundled Mihomo core and the same TUN/service lifecycle; Clashfork manages DNS rather than using
+  a `.conf` file's DNS or ListenPort settings.
+- On startup, Clashfork inspects the service-owned previous session before showing a
+  connection state. A healthy core is re-leased to the new app instance and its runtime is
+  reloaded only when the staged configuration changed. If adoption cannot verify the
+  controller and TUN, the service stops the old core, Clashfork confirms the ClashforkTUN
+  routes were released, and a fresh warm core is started. A saved session proof by itself is
+  never reported as connected.
 - No fork code changes the Windows system proxy, firewall, DNS, or routes outside the
   service-owned Mihomo TUN lifecycle.
 - Traffic history is local SQLite. It stores minute totals and app/route attribution only, not
@@ -49,7 +58,8 @@ cargo test --locked -p clashfork --lib
 ```
 
 Run the real pinned-core check. It starts the bundled Mihomo process on loopback with TUN disabled
-and reloads generated rule policy through the core controller; it does not modify host networking:
+and reloads generated rule policy through the core controller, including WireGuard Rule and Global
+config validation; it does not modify host networking:
 
 ```powershell
 cargo test --locked -p clashfork --lib -- --ignored stock_mihomo_
