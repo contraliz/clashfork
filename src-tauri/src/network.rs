@@ -268,9 +268,18 @@ fn is_tunnel_route(is_up: bool, native_tunnel_type: bool, alias: &str, descripti
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn active_competing_tunnel() -> bool {
     false
+}
+
+#[cfg(target_os = "macos")]
+pub fn active_competing_tunnel() -> bool {
+    // A best route to a public address that already selects a different utun means another
+    // tunnel owns the 1.0.0.0/8-style routes Clashfork needs. This is read-only.
+    macos_interface_for("1.1.1.1").is_some_and(|name| {
+        name.starts_with("utun") && !name.eq_ignore_ascii_case(crate::rules::TUN_DEVICE)
+    })
 }
 
 #[cfg(test)]
@@ -285,7 +294,7 @@ mod tests {
 
     #[test]
     fn unsupported_platforms_report_no_advisory() {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         assert!(!super::active_competing_tunnel());
     }
 

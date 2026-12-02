@@ -193,6 +193,7 @@ let state: AppState = {
   },
   customAppGroups: customGroups,
   historyPaused: false,
+  sniffing: true,
 }
 
 if (useGlobalUnselectedFixture) state.selection.globalNodeId = null
@@ -577,6 +578,13 @@ export async function invoke(command: string, args?: Record<string, unknown>): P
             : null
       return delay(snapshot())
     }
+    case 'set_sniffing':
+      state.sniffing = Boolean(args?.enabled)
+      return delay(snapshot())
+    case 'ensure_service':
+      runtime.serviceAvailable = true
+      runtime.serviceMessage = null
+      return delay(snapshot())
     case 'set_history_paused':
       state.historyPaused = Boolean(args?.paused)
       return delay(snapshot())

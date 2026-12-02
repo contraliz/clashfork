@@ -39,6 +39,16 @@ pub async fn set_selection(runtime: Runtime<'_>, selection: Selection) -> Result
 }
 
 #[tauri::command]
+pub async fn set_sniffing(runtime: Runtime<'_>, enabled: bool) -> Result<Snapshot, String> {
+    runtime.set_sniffing(enabled).await.map_err(command_error)
+}
+
+#[tauri::command]
+pub async fn ensure_service(runtime: Runtime<'_>) -> Result<Snapshot, String> {
+    runtime.ensure_service().await.map_err(command_error)
+}
+
+#[tauri::command]
 pub async fn preview_import(runtime: Runtime<'_>, input: String) -> Result<ImportPreview, String> {
     runtime.preview_import(input).await.map_err(command_error)
 }

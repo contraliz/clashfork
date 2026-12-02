@@ -251,10 +251,16 @@ pub struct AppState {
     pub selection: Selection,
     pub custom_app_groups: Vec<CustomAppGroup>,
     pub history_paused: bool,
+    #[serde(default = "default_sniffing")]
+    pub sniffing: bool,
 }
 
 fn default_schema_version() -> u32 {
     2
+}
+
+fn default_sniffing() -> bool {
+    true
 }
 
 impl Default for AppState {
@@ -269,6 +275,7 @@ impl Default for AppState {
             selection: Selection::default(),
             custom_app_groups: Vec::new(),
             history_paused: false,
+            sniffing: default_sniffing(),
         }
     }
 }

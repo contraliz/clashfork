@@ -691,7 +691,7 @@ try {
     { name: '1920x1000', width: 1920, height: 1000 },
     { name: '2560x1375', width: 2560, height: 1375 },
   ]
-  const screens = ['Dashboard', 'Nodes', 'Rulesets', 'Live Connections', 'Logs']
+  const screens = ['Dashboard', 'Nodes', 'Rulesets', 'Live Connections', 'Logs', 'Settings']
   for (const screen of screens) {
     for (const viewport of viewports) {
       await page.setViewportSize({ width: viewport.width, height: viewport.height })
@@ -705,7 +705,7 @@ try {
         navCount: document.querySelectorAll('.nav-item').length,
       }))
       assert.equal(shell.sidebarWidth, viewport.width <= 900 ? 62 : 180, `${screen} sidebar must match the responsive rail at ${viewport.name}`)
-      assert.equal(shell.navCount, 5, `${screen} navigation must remain available at ${viewport.name}`)
+      assert.equal(shell.navCount, 6, `${screen} navigation must remain available at ${viewport.name}`)
       assert.ok(shell.pageRight <= viewport.width, `${screen} content must stay within the window at ${viewport.name}`)
       if (viewport.width >= 1920) {
         assert.ok(shell.pageWidth >= 1600, `${screen} should use the wide content pane at ${viewport.name}`)
@@ -892,7 +892,7 @@ try {
 
   assert.deepEqual(errors, [])
   assert.deepEqual(consoleIssues, [])
-  console.log('Browser fixture passed on all five screens at 800x640, 1280x800, 1920x1000, and 2560x1375, including filter accounting, chart inspection, vertical traffic layouts, and wide-window fit.')
+  console.log('Browser fixture passed on all six screens at 800x640, 1280x800, 1920x1000, and 2560x1375, including filter accounting, chart inspection, vertical traffic layouts, and wide-window fit.')
 
   const freshPage = await browser.newPage({
     viewport: { width: 1280, height: 800 },

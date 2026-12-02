@@ -144,6 +144,24 @@ export function DashboardPage({ snapshot, onSnapshot, onError }: Props) {
     <div className="dashboard-page">
       <PageHeader title="Dashboard" />
 
+      {!runtime.serviceAvailable ? (
+        <Banner tone="error">
+          <div className="banner-action-row">
+            <span>
+              {runtime.serviceMessage ??
+                'The Clashfork TUN service is not available. Install or repair it to enable the VPN.'}
+            </span>
+            <Button
+              variant="primary"
+              busy={busy === 'service'}
+              disabled={busy !== null}
+              onClick={() => void run('service', () => api.ensureService())}
+            >
+              Install service
+            </Button>
+          </div>
+        </Banner>
+      ) : null}
       {runtime.competingTunnel ? (
         <Banner tone="warning">
           Another active tunnel adapter currently owns the selected outbound route. Pause it before connecting Clashfork. Clashfork has not changed system routing.

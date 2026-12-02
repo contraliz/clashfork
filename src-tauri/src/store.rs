@@ -134,6 +134,17 @@ mod tests {
     }
 
     #[test]
+    fn legacy_state_without_sniffing_defaults_to_enabled() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::at(dir.path().join("appdata")).unwrap();
+        let mut value = serde_json::to_value(AppState::default()).unwrap();
+        value.as_object_mut().unwrap().remove("sniffing");
+        std::fs::write(&paths.state_file, serde_json::to_vec(&value).unwrap()).unwrap();
+        let loaded = load_state(&paths).unwrap();
+        assert!(loaded.sniffing, "existing installs must keep sniffing on");
+    }
+
+    #[test]
     fn empty_block_ruleset_and_dashboard_selection_round_trip() {
         let dir = tempdir().unwrap();
         let paths = AppPaths::at(dir.path().join("appdata")).unwrap();

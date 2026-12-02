@@ -439,6 +439,26 @@ impl AppRuntime {
         }
     }
 
+    async fn recent_core_logs(&self) -> Vec<String> {
+        let Ok(credentials) = security::current_owner_credentials(&self.paths.data_root) else {
+            return Vec::new();
+        };
+        match clashfork_service_ipc::get_clash_logs(&credentials).await {
+            Ok(response) if response.code == 0 => response.data.unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    async fn actionable_start_error(&self, error: anyhow::Error) -> anyhow::Error {
+        let logs = self.recent_core_logs().await;
+        if let Some(message) = tun_failure_message(&logs) {
+            self.diagnostics
+                .push("app", "error", format!("VPN start failed: {message}"));
+            return anyhow::anyhow!(message);
+        }
+        error
+    }
+
     pub fn emit_snapshot(&self) {
         let _ = self.app.emit("snapshot-changed", self.snapshot());
     }
@@ -814,6 +834,7 @@ impl AppRuntime {
                         Err(error) => Err(error),
                     };
                     if let Err(error) = readiness {
+                        let error = self.actionable_start_error(error).await;
                         self.recover_warm_activation_failure(&standby, active_candidate)
                             .await;
                         self.fail_start(&error);
@@ -958,6 +979,7 @@ impl AppRuntime {
         )
         .await;
         if let Err(error) = ready {
+            let error = self.actionable_start_error(error).await;
             self.record_startup_stage(
                 "authenticated controller mode-ready",
                 mode_ready_started.elapsed(),
@@ -1007,6 +1029,7 @@ impl AppRuntime {
             ),
             Ok(true) => {}
             Err(error) => {
+                let error = self.actionable_start_error(error).await;
                 let active_candidate = ActiveCore {
                     core: core_session,
                     yaml: compiled.yaml,
@@ -2905,6 +2928,33 @@ impl AppRuntime {
         Ok(self.snapshot())
     }
 
+    pub async fn set_sniffing(self: &Arc<Self>, enabled: bool) -> Result<Snapshot> {
+        let _gate = self.apply_gate.lock().await;
+        let mut candidate = self.state.lock().clone();
+        candidate.sniffing = enabled;
+        let active = { self.engine.lock().active.is_some() };
+        self.commit_locked(candidate, active).await?;
+        self.emit_snapshot();
+        Ok(self.snapshot())
+    }
+
+    pub async fn ensure_service(self: &Arc<Self>) -> Result<Snapshot> {
+        #[cfg(target_os = "macos")]
+        {
+            let paths = self.paths.clone();
+            tokio::task::spawn_blocking(move || paths.install_or_repair_macos_service())
+                .await
+                .context("the macOS service installation task did not complete")??;
+            self.probe_service().await;
+            self.emit_snapshot();
+            return Ok(self.snapshot());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            bail!("Run the Clashfork installer to register the TUN service.");
+        }
+    }
+
     pub fn clear_history(self: &Arc<Self>) -> Result<Snapshot> {
         let mut history = self.history.lock();
         history.clear()?;
@@ -3833,6 +3883,28 @@ fn can_retain_warm_core(controller_confirms_tun_off: bool, routes_absent: Option
     controller_confirms_tun_off && routes_absent == Some(true)
 }
 
+fn tun_failure_message(logs: &[String]) -> Option<String> {
+    if let Some(line) = logs
+        .iter()
+        .find(|line| line.contains("add route") && line.contains("file exists"))
+    {
+        return Some(format!(
+            "Another VPN already owns Clashfork's TUN routes ({}). Quit Clash Verge or any other TUN client, then try again.",
+            line.trim()
+        ));
+    }
+    if let Some(line) = logs
+        .iter()
+        .find(|line| line.contains("Start TUN listening error"))
+    {
+        return Some(format!(
+            "Mihomo could not start its TUN listener ({}). If another VPN or proxy is running, quit it and try again.",
+            line.trim()
+        ));
+    }
+    None
+}
+
 async fn wait_for_tun_routes_ready(
     controller: &CoreController,
     expected_mode: &str,
@@ -4472,6 +4544,26 @@ mod route_class_tests {
         assert!(runtime_needs_reload(None, "fingerprint"));
         assert!(runtime_needs_reload(Some("old"), "new"));
         assert!(!runtime_needs_reload(Some("same"), "same"));
+    }
+}
+
+#[cfg(test)]
+mod tun_failure_tests {
+    #[test]
+    fn route_collision_logs_become_an_actionable_message() {
+        let logs = vec![
+            "time=\"x\" level=error msg=\"Start TUN listening error: configure tun interface: add route: 1.0.0.0/8: file exists\""
+                .to_owned(),
+        ];
+        let message = super::tun_failure_message(&logs).expect("collision must be classified");
+        assert!(message.contains("Quit Clash Verge"), "{message}");
+        assert!(message.contains("file exists"), "{message}");
+    }
+
+    #[test]
+    fn unrelated_core_logs_do_not_replace_the_startup_error() {
+        let logs = vec!["level=info msg=\"started\"".to_owned()];
+        assert!(super::tun_failure_message(&logs).is_none());
     }
 }
 

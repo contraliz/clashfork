@@ -634,6 +634,24 @@ pub fn build_runtime_yaml(
         "find-process-mode",
         Value::String("always".to_owned()),
     );
+    if state.sniffing {
+        let mut sniffer = Mapping::new();
+        map_insert(&mut sniffer, "enable", Value::Bool(true));
+        map_insert(&mut sniffer, "parse-pure-ip", Value::Bool(true));
+        map_insert(&mut sniffer, "override-destination", Value::Bool(false));
+        let mut sniff = Mapping::new();
+        for (protocol, ports) in [
+            ("HTTP", &["80"][..]),
+            ("TLS", &["443", "8443"][..]),
+            ("QUIC", &["443", "8443"][..]),
+        ] {
+            let mut entry = Mapping::new();
+            map_insert(&mut entry, "ports", sequence_strings(ports));
+            map_insert(&mut sniff, protocol, Value::Mapping(entry));
+        }
+        map_insert(&mut sniffer, "sniff", Value::Mapping(sniff));
+        map_insert(&mut root, "sniffer", Value::Mapping(sniffer));
+    }
     map_insert(&mut root, "unified-delay", Value::Bool(true));
     map_insert(
         &mut root,
@@ -919,6 +937,7 @@ mod tests {
             },
             custom_app_groups: vec![],
             history_paused: false,
+            sniffing: true,
         };
         let mut secrets = SecretStore::default();
         let mut first = Mapping::new();
@@ -1197,6 +1216,60 @@ mod tests {
                 assert_eq!(nameservers, &expected_pool);
             }
         }
+    }
+
+    #[test]
+    fn sniffer_recovers_hostnames_for_pure_ip_and_quic_flows() {
+        let (state, secrets, selection) = base();
+        let controller = ControllerConfig {
+            port: 19000,
+            secret: "fixture-secret".into(),
+            dns_port: 19198,
+        };
+        let compiled =
+            build_runtime_yaml(&state, &secrets, &selection, &controller, false).unwrap();
+        let value: Value = serde_yaml_ng::from_str(&compiled.yaml).unwrap();
+        let sniffer = &value["sniffer"];
+
+        assert_eq!(sniffer["enable"].as_bool(), Some(true));
+        assert_eq!(
+            sniffer["parse-pure-ip"].as_bool(),
+            Some(true),
+            "connections to literal addresses must still be sniffed"
+        );
+        assert_eq!(
+            sniffer["override-destination"].as_bool(),
+            Some(false),
+            "sniffing may inform rules but must not rewrite the destination"
+        );
+        let expected = |ports: &[&str]| {
+            ports
+                .iter()
+                .map(|port| Value::String((*port).to_owned()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            sniffer["sniff"]["HTTP"]["ports"].as_sequence(),
+            Some(&expected(&["80"]))
+        );
+        assert_eq!(
+            sniffer["sniff"]["TLS"]["ports"].as_sequence(),
+            Some(&expected(&["443", "8443"]))
+        );
+        assert_eq!(
+            sniffer["sniff"]["QUIC"]["ports"].as_sequence(),
+            Some(&expected(&["443", "8443"]))
+        );
+
+        let mut quiet = state.clone();
+        quiet.sniffing = false;
+        let compiled =
+            build_runtime_yaml(&quiet, &secrets, &selection, &controller, false).unwrap();
+        let value: Value = serde_yaml_ng::from_str(&compiled.yaml).unwrap();
+        assert!(
+            value.get("sniffer").is_none(),
+            "disabling sniffing must omit the block rather than emit enable: false"
+        );
     }
 
     #[test]

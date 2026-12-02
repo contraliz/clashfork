@@ -9,6 +9,7 @@ import { DashboardPage } from './pages/DashboardPage'
 import { LogsPage } from './pages/LogsPage'
 import { NodesPage } from './pages/NodesPage'
 import { RulesetsPage } from './pages/RulesetsPage'
+import { SettingsPage } from './pages/SettingsPage'
 import type { Snapshot } from './types'
 
 const pageTitles: Record<Page, string> = {
@@ -17,6 +18,7 @@ const pageTitles: Record<Page, string> = {
   rulesets: 'Rulesets',
   connections: 'Live Connections',
   logs: 'Logs',
+  settings: 'Settings',
 }
 
 function App() {
@@ -85,6 +87,9 @@ function App() {
     connections: <ConnectionsPage snapshot={snapshot} />,
     logs: (
       <LogsPage snapshot={snapshot} onSnapshot={updateSnapshot} onError={reportError} />
+    ),
+    settings: (
+      <SettingsPage snapshot={snapshot} onSnapshot={updateSnapshot} onError={reportError} />
     ),
   }[page]
 

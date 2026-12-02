@@ -29,6 +29,7 @@ export const emptyState = (): AppState => ({
   selection: { mode: 'rule', rulesetId: null, globalNodeId: null },
   customAppGroups: [],
   historyPaused: false,
+  sniffing: true,
 })
 
 export const emptySnapshot = (): Snapshot => ({
@@ -38,7 +39,7 @@ export const emptySnapshot = (): Snapshot => ({
     coreStatus: 'off',
     serviceAvailable: false,
     serviceMessage:
-      'The Clashfork service is not installed. Reinstall Clashfork to enable the TUN VPN.',
+      'The Clashfork TUN service is not running. Install or repair it to enable the VPN.',
     lastError: null,
     activeSummary: null,
     competingTunnel: false,
@@ -75,6 +76,8 @@ export const api = {
   getSnapshot: () => call<Snapshot>('get_snapshot'),
   setVpn: (enabled: boolean) => call<Snapshot>('set_vpn', { enabled }),
   setSelection: (selection: Selection) => call<Snapshot>('set_selection', { selection }),
+  setSniffing: (enabled: boolean) => call<Snapshot>('set_sniffing', { enabled }),
+  ensureService: () => call<Snapshot>('ensure_service'),
   previewImport: (input: string) => call<ImportPreview>('preview_import', { input }),
   cancelImport: (previewId: string) => call<void>('cancel_import', { previewId }),
   confirmImport: (previewId: string, title?: string) =>

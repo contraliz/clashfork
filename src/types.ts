@@ -140,6 +140,7 @@ export interface AppState {
   selection: Selection
   customAppGroups: CustomAppGroup[]
   historyPaused: boolean
+  sniffing: boolean
 }
 
 export interface Snapshot {

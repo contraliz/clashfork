@@ -2,7 +2,7 @@ import packageInfo from '../../package.json'
 import type { RuntimeView } from '../types'
 import { Icon, Logo, type IconName } from './Icon'
 
-export type Page = 'dashboard' | 'nodes' | 'rulesets' | 'connections' | 'logs'
+export type Page = 'dashboard' | 'nodes' | 'rulesets' | 'connections' | 'logs' | 'settings'
 
 const navigation: Array<{ page: Page; label: string; icon: IconName }> = [
   { page: 'dashboard', label: 'Dashboard', icon: 'dashboard' },
@@ -10,6 +10,7 @@ const navigation: Array<{ page: Page; label: string; icon: IconName }> = [
   { page: 'rulesets', label: 'Rulesets', icon: 'rulesets' },
   { page: 'connections', label: 'Live Connections', icon: 'activity' },
   { page: 'logs', label: 'Logs', icon: 'logs' },
+  { page: 'settings', label: 'Settings', icon: 'settings' },
 ]
 
 export function Sidebar({

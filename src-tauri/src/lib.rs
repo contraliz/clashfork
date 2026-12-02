@@ -46,6 +46,8 @@ pub fn run() {
             commands::get_snapshot,
             commands::set_vpn,
             commands::set_selection,
+            commands::set_sniffing,
+            commands::ensure_service,
             commands::preview_import,
             commands::cancel_import,
             commands::confirm_import,
