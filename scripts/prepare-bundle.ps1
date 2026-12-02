@@ -3,10 +3,11 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $resources = Join-Path $repo 'src-tauri/resources'
 $build = Join-Path $repo 'target/service'
+New-Item -ItemType Directory -Force -Path $resources | Out-Null
 $target = 'x86_64-pc-windows-msvc'
 $service = Join-Path $repo 'vendor/clashfork-service-ipc'
 $core = Join-Path $resources 'clashfork-core.exe'
-$coreHash = (Get-Content -LiteralPath (Join-Path $resources 'MIHOMO_CORE_SHA256.txt') -Raw).Trim()
+$coreHash = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'mihomo-core.sha256') -Raw).Trim()
 $compiler = & rustc -vV
 if ($LASTEXITCODE -ne 0 -or "host: $target" -notin $compiler) {
     throw 'Build Clashfork with the Windows x64 MSVC Rust toolchain.'

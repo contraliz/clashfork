@@ -12,23 +12,13 @@ permissions:
 
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            rust_target: aarch64-apple-darwin
-            artifact: Clashfork-macOS-Apple-Silicon
-          - runner: macos-15-intel
-            rust_target: x86_64-apple-darwin
-            artifact: Clashfork-macOS-Intel
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
-          targets: ${{ matrix.rust_target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
           components: rustfmt
       - uses: actions/setup-node@v4
         with:
@@ -39,12 +29,12 @@ jobs:
       - run: cargo fmt --check
       - run: cargo test --locked -p clashfork --lib
       - run: cargo test --locked --manifest-path vendor/clashfork-service-ipc/Cargo.toml --features standalone,client,test
-      - run: npm run build
-      - name: Verify DMG structure and bundled core
+      - run: npm run build:macos
+      - name: Verify universal DMG structure
         shell: bash
         run: |
           set -euxo pipefail
-          dmg=(target/release/bundle/dmg/*.dmg)
+          dmg=(target/universal-apple-darwin/release/bundle/dmg/*.dmg)
           test -f "${dmg[0]}"
           test "${#dmg[@]}" -eq 1
           hdiutil verify "${dmg[0]}"
@@ -59,13 +49,23 @@ jobs:
           attached=1
           app=(/tmp/clashfork-dmg/*.app)
           test -d "${app[0]}"
+          assert_universal() {
+            local archs
+            archs=$(lipo -archs "$1")
+            echo "$1: $archs"
+            [[ "$archs" == *arm64* && "$archs" == *x86_64* ]]
+          }
+          assert_universal "${app[0]}/Contents/Resources/resources/clashfork-core"
+          assert_universal "${app[0]}/Contents/Resources/resources/clashfork-service"
+          assert_universal "${app[0]}/Contents/Resources/resources/clashfork-service-install"
+          assert_universal "${app[0]}/Contents/Resources/resources/clashfork-service-uninstall"
           test -x "${app[0]}/Contents/Resources/resources/clashfork-core"
           "${app[0]}/Contents/Resources/resources/clashfork-core" -v | grep -F 'v1.19.34'
-          test -x "${app[0]}/Contents/Resources/resources/clashfork-service-install"
-          test -x "${app[0]}/Contents/Resources/resources/clashfork-service"
           test -x "${app[0]}/Contents/Resources/resources/Uninstall Clashfork Service.command"
           app_executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${app[0]}/Contents/Info.plist")
           test -x "${app[0]}/Contents/MacOS/${app_executable}"
+          assert_universal "${app[0]}/Contents/MacOS/${app_executable}"
+          codesign --verify --strict --verbose=2 "${app[0]}"
           open "${app[0]}"
           for _ in {1..20}; do pgrep -x "$app_executable" >/dev/null && break; sleep 1; done
           if ! pgrep -x "$app_executable" >/dev/null; then
@@ -85,7 +85,7 @@ jobs:
         run: |
           set -euo pipefail
           core_hash=$(shasum -a 256 src-tauri/resources/clashfork-core | awk '{print $1}')
-          sudo "target/service/${{ matrix.rust_target }}/release/clashfork-service-install" \
+          sudo "target/service/aarch64-apple-darwin/release/clashfork-service-install" \
             --install-service \
             --install-core "$PWD/src-tauri/resources/clashfork-core" \
             --sha256 "$core_hash"
@@ -99,7 +99,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          helper="target/service/${{ matrix.rust_target }}/release/clashfork-service-uninstall"
+          helper="target/service/aarch64-apple-darwin/release/clashfork-service-uninstall"
           if [[ -x "$helper" ]]; then sudo "$helper"; fi
           interface=$(/sbin/route -n get 1.1.1.1 2>/dev/null | awk '/interface:/ { print $2; exit }' || true)
           if [[ "$interface" == "utun1000" ]]; then
@@ -108,9 +108,9 @@ jobs:
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
+          name: Clashfork-macOS-universal
           path: |
-            target/release/bundle/dmg/*.dmg
+            target/universal-apple-darwin/release/bundle/dmg/*.dmg
             docs/macos.md
           if-no-files-found: error
           retention-days: 14

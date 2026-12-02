@@ -9,8 +9,8 @@
     "build:web": "tsc --noEmit && vite build",
     "test": "node scripts/ui-qa.mjs",
     "tauri": "tauri",
-    "build": "tauri build -- --locked",
-    "prebuild": "node scripts/prepare-bundle.mjs",
+    "build": "node scripts/prepare-bundle.mjs && tauri build -- --locked",
+    "build:macos": "node scripts/prepare-bundle.mjs --universal && tauri build --target universal-apple-darwin --bundles app -- --locked && node scripts/package-macos-dmg.mjs",
     "prepare:bundle": "node scripts/prepare-bundle.mjs",
     "qa:ui": "node scripts/ui-qa.mjs"
   },

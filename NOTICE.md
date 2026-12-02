@@ -19,7 +19,7 @@ License, version 3 only (`LICENSE`).
   `25f0d3444631c68cf8fcec7a81a65d5e3cba77cfe3554d92f9609c6e2c1285bb`.
   Only the unmodified `mihomo-windows-amd64-v2.exe` is bundled and renamed
   `clashfork-core.exe`. Its binary SHA-256 is recorded in
-  `src-tauri/resources/MIHOMO_CORE_SHA256.txt` and checked by the build/install flow.
+  `scripts/mihomo-core.sha256` and checked by the build/install flow.
 
 ## Original portions
 
