@@ -63,7 +63,6 @@ pub struct EngineState {
     unresolved_owner: bool,
     generation: u64,
     competing_tunnel: bool,
-    pending_reconnect_services: HashSet<String>,
 }
 
 impl Default for EngineState {
@@ -79,7 +78,6 @@ impl Default for EngineState {
             unresolved_owner: false,
             generation: 0,
             competing_tunnel: false,
-            pending_reconnect_services: HashSet::new(),
         }
     }
 }
@@ -110,6 +108,7 @@ pub struct AppRuntime {
     pub subscription_http: Client,
     pub state: Mutex<AppState>,
     pub secrets: Mutex<SecretStore>,
+    pub(crate) timeout_notice: Mutex<Option<crate::timeouts::Notice>>,
     pub previews: Mutex<HashMap<String, PendingImport>>,
     pub engine: Mutex<EngineState>,
     pub live: Mutex<LiveState>,
@@ -175,6 +174,7 @@ impl AppRuntime {
             subscription_http,
             state: Mutex::new(state),
             secrets: Mutex::new(secrets),
+            timeout_notice: Mutex::new(None),
             previews: Mutex::new(HashMap::new()),
             engine: Mutex::new(EngineState::default()),
             live: Mutex::new(LiveState::default()),
@@ -197,7 +197,7 @@ impl AppRuntime {
     pub fn snapshot(&self) -> Snapshot {
         let mut state = self.state.lock().clone();
         recompute_counts(&mut state);
-        {
+        let pending = {
             let secrets = self.secrets.lock();
             for node in &mut state.nodes {
                 node.latency_ms = None;
@@ -219,7 +219,8 @@ impl AppRuntime {
                     node.latency_measured_at_ms = Some(record.measured_at_ms);
                 }
             }
-        }
+            pending_reconnect_services(&state, secrets.last_session.as_ref())
+        };
         let engine = self.engine.lock();
         let active = engine.active.as_ref();
         let recovery_pending = engine.unresolved_owner || engine.unresolved_session.is_some();
@@ -246,11 +247,11 @@ impl AppRuntime {
                 last_error: engine.last_error.clone(),
                 active_summary,
                 competing_tunnel: engine.competing_tunnel,
-                pending_reconnect_services: engine
-                    .pending_reconnect_services
-                    .iter()
-                    .cloned()
-                    .collect(),
+                pending_reconnect_services: if active.is_some() {
+                    pending
+                } else {
+                    Vec::new()
+                },
                 recovery_pending,
             },
         }
@@ -275,6 +276,7 @@ impl AppRuntime {
         }
         let _ = paths;
         tauri::async_runtime::spawn(sampler_loop(self.clone()));
+        tauri::async_runtime::spawn(crate::timeouts::watch(self.clone()));
         tauri::async_runtime::spawn(startup_service_probe(self.clone()));
         tauri::async_runtime::spawn(service_monitor_loop(self.clone()));
     }
@@ -848,10 +850,9 @@ impl AppRuntime {
                     engine.status = CoreStatus::On;
                     engine.last_error = None;
                     engine.generation = self.generation.fetch_add(1, Ordering::SeqCst);
-                    engine.pending_reconnect_services.clear();
                     let generation = engine.generation;
                     drop(engine);
-                    self.record_session_fingerprint(&compiled.yaml);
+                    self.record_session_fingerprint(&compiled.yaml, SessionKind::Active);
                     *self.live.lock() = LiveState {
                         active: true,
                         available: false,
@@ -1070,7 +1071,6 @@ impl AppRuntime {
         engine.status = CoreStatus::On;
         engine.last_error = None;
         engine.generation = self.generation.fetch_add(1, Ordering::SeqCst);
-        engine.pending_reconnect_services.clear();
         let generation = engine.generation;
         drop(engine);
         {
@@ -1155,18 +1155,15 @@ impl AppRuntime {
         store::save_secrets(&self.paths, &secrets)
     }
 
-    /// Remembers the exact runtime now loaded into the core so a later adoption can
-    /// skip an unnecessary reload. A failed write only costs one extra reload.
-    fn record_session_fingerprint(&self, yaml: &str) {
+    fn record_session_fingerprint(&self, yaml: &str, kind: SessionKind) {
         let fingerprint = service_client::runtime_fingerprint(yaml);
         let mut secrets = self.secrets.lock();
         let Some(session) = secrets.last_session.as_mut() else {
             return;
         };
-        if session.runtime_fingerprint.as_deref() == Some(fingerprint.as_str()) {
+        if !update_session_runtime(session, kind, fingerprint) {
             return;
         }
-        session.runtime_fingerprint = Some(fingerprint);
         if let Err(error) = store::save_secrets(&self.paths, &secrets) {
             self.diagnostics.push(
                 "app",
@@ -1306,10 +1303,10 @@ impl AppRuntime {
             match self.adopt_previous_core(&status).await {
                 Ok(kind) => {
                     let message = match kind {
-                        AdoptedCoreKind::Active => {
+                        SessionKind::Active => {
                             "Adopted the running core and renewed its session lease; TUN and controller state verified."
                         }
-                        AdoptedCoreKind::Standby => {
+                        SessionKind::Standby => {
                             "Adopted the running core and renewed its session lease; TUN remains disabled."
                         }
                     };
@@ -1452,7 +1449,7 @@ impl AppRuntime {
     async fn adopt_previous_core(
         &self,
         status: &clashfork_service_ipc::ServiceStatusSnapshot,
-    ) -> Result<AdoptedCoreKind> {
+    ) -> Result<SessionKind> {
         if status.core_pid.is_none() {
             bail!("The service reported no running core to adopt");
         }
@@ -1466,13 +1463,17 @@ impl AppRuntime {
             .context("The previous session has no protected controller record")?;
         let session_token = service_client::new_session_token();
         let proof = service_client::adopt(&self.paths, &session_token).await?;
-        self.save_session(
-            &session_token,
-            proof.generation,
-            &controller_config,
-            stored.runtime_fingerprint.clone(),
-        )
-        .context("the renewed session proof could not be saved")?;
+        {
+            // Adoption renews ownership of the same running session.
+            let mut secrets = self.secrets.lock();
+            secrets.last_session = Some(StoredSession {
+                token: session_token,
+                generation: proof.generation,
+                ..stored.clone()
+            });
+            store::save_secrets(&self.paths, &secrets)
+                .context("the renewed session proof could not be saved")?;
+        }
         let controller = CoreController::new(
             controller_config.port,
             controller_config.secret.clone(),
@@ -1480,11 +1481,11 @@ impl AppRuntime {
         );
         let initial = controller_status_with_timeout(&controller, Duration::from_secs(6)).await?;
         match adopted_core_kind(initial.tun_enabled) {
-            Some(AdoptedCoreKind::Active) => {
+            Some(SessionKind::Active) => {
                 self.adopt_active_core(controller, controller_config, stored, proof)
                     .await
             }
-            Some(AdoptedCoreKind::Standby) => {
+            Some(SessionKind::Standby) => {
                 self.adopt_standby_core(controller, controller_config, stored, proof)
                     .await
             }
@@ -1498,16 +1499,10 @@ impl AppRuntime {
         controller_config: ControllerConfig,
         stored: StoredSession,
         proof: clashfork_service_ipc::OwnerSessionProof,
-    ) -> Result<AdoptedCoreKind> {
+    ) -> Result<SessionKind> {
         let (state, secrets) = (self.state.lock().clone(), self.secrets.lock().clone());
         rules::selection_is_valid(&state, &state.selection)?;
-        let compiled = rules::build_runtime_yaml(
-            &state,
-            &secrets,
-            &state.selection,
-            &controller_config,
-            true,
-        )?;
+        let compiled = build_session_runtime(&state, secrets, &controller_config)?;
         self.validate_config(&compiled.yaml).await?;
         let expected_mode = match state.selection.mode {
             Mode::Rule => "rule",
@@ -1542,7 +1537,7 @@ impl AppRuntime {
                 format!("Could not close previous flows after adopting the core: {error}"),
             );
         }
-        self.record_session_fingerprint(&compiled.yaml);
+        self.record_session_fingerprint(&compiled.yaml, SessionKind::Active);
         let summary =
             rules::active_summary(&state, &state.selection).unwrap_or_else(|_| "Connected".into());
         let active = ActiveCore {
@@ -1567,7 +1562,6 @@ impl AppRuntime {
         engine.unresolved_owner = false;
         engine.unresolved_session = None;
         engine.generation = self.generation.fetch_add(1, Ordering::SeqCst);
-        engine.pending_reconnect_services.clear();
         let generation = engine.generation;
         drop(engine);
         *self.live.lock() = LiveState {
@@ -1576,7 +1570,7 @@ impl AppRuntime {
             generation,
             ..LiveState::default()
         };
-        Ok(AdoptedCoreKind::Active)
+        Ok(SessionKind::Active)
     }
 
     async fn adopt_standby_core(
@@ -1585,7 +1579,7 @@ impl AppRuntime {
         controller_config: ControllerConfig,
         stored: StoredSession,
         proof: clashfork_service_ipc::OwnerSessionProof,
-    ) -> Result<AdoptedCoreKind> {
+    ) -> Result<SessionKind> {
         let yaml = rules::build_standby_yaml(&controller_config)?;
         let fingerprint = service_client::runtime_fingerprint(&yaml);
         if runtime_needs_reload(stored.runtime_fingerprint.as_deref(), &fingerprint) {
@@ -1603,7 +1597,7 @@ impl AppRuntime {
         if !can_retain_warm_core(true, wait_for_tun_routes_disabled().await) {
             bail!("Windows did not confirm that the adopted core left TUN routes released");
         }
-        self.record_session_fingerprint(&yaml);
+        self.record_session_fingerprint(&yaml, SessionKind::Standby);
         let core = CoreSession {
             session: proof,
             controller,
@@ -1619,10 +1613,9 @@ impl AppRuntime {
             engine.unresolved_owner = false;
             engine.unresolved_session = None;
             engine.generation = self.generation.fetch_add(1, Ordering::SeqCst);
-            engine.pending_reconnect_services.clear();
         }
         *self.live.lock() = LiveState::default();
-        Ok(AdoptedCoreKind::Standby)
+        Ok(SessionKind::Standby)
     }
 
     async fn replace_previous_session(
@@ -1793,7 +1786,7 @@ impl AppRuntime {
         }
         .await;
         if restored.is_ok() {
-            self.record_session_fingerprint(&standby.yaml);
+            self.record_session_fingerprint(&standby.yaml, SessionKind::Standby);
             let mut engine = self.engine.lock();
             engine.active = None;
             engine.standby = Some(standby.clone());
@@ -1931,7 +1924,7 @@ impl AppRuntime {
                     format!("Could not close all flows before standby: {error}"),
                 );
             }
-            self.record_session_fingerprint(&standby_yaml);
+            self.record_session_fingerprint(&standby_yaml, SessionKind::Standby);
             {
                 let mut engine = self.engine.lock();
                 engine.active = None;
@@ -1942,7 +1935,6 @@ impl AppRuntime {
                 engine.status = CoreStatus::Off;
                 engine.last_error = None;
                 engine.generation = self.generation.fetch_add(1, Ordering::SeqCst);
-                engine.pending_reconnect_services.clear();
             }
             *self.live.lock() = LiveState::default();
             self.diagnostics.push(
@@ -1971,7 +1963,6 @@ impl AppRuntime {
                     engine.status = CoreStatus::Off;
                     engine.last_error = None;
                     engine.generation = self.generation.fetch_add(1, Ordering::SeqCst);
-                    engine.pending_reconnect_services.clear();
                 }
                 *self.live.lock() = LiveState::default();
                 self.diagnostics.push(
@@ -2121,13 +2112,7 @@ impl AppRuntime {
                 .context("The VPN is not connected; routing cannot be applied.")?
         };
         let secrets = self.secrets.lock().clone();
-        let compiled = rules::build_runtime_yaml(
-            candidate,
-            &secrets,
-            &candidate.selection,
-            &active.core.controller_config,
-            true,
-        )?;
+        let compiled = build_session_runtime(candidate, secrets, &active.core.controller_config)?;
         self.validate_config(&compiled.yaml).await?;
         let staged =
             service_client::stage(&self.paths, compiled.yaml.clone(), &active.core.session).await?;
@@ -2156,7 +2141,7 @@ impl AppRuntime {
                 format!("Could not close all existing flows after routing switch: {error}"),
             );
         }
-        self.record_session_fingerprint(&compiled.yaml);
+        self.record_session_fingerprint(&compiled.yaml, SessionKind::Active);
         let summary = rules::active_summary(candidate, &candidate.selection)?;
         let rule_attributions = compiled.rule_attributions.clone();
         let generation = {
@@ -2170,7 +2155,6 @@ impl AppRuntime {
                 active_state.rule_attributions = rule_attributions;
             }
             engine.generation = self.generation.fetch_add(1, Ordering::SeqCst);
-            engine.pending_reconnect_services.clear();
             engine.generation
         };
         {
@@ -2203,7 +2187,7 @@ impl AppRuntime {
                 .await
                 .is_ok()
         {
-            self.record_session_fingerprint(&active.yaml);
+            self.record_session_fingerprint(&active.yaml, SessionKind::Active);
             self.diagnostics.push(
                 "app",
                 "warn",
@@ -2484,13 +2468,7 @@ impl AppRuntime {
                 entry.name = group.name.clone();
                 entry.conditions = group.conditions.clone();
             }
-            if let crate::models::Destination::Node { node_id } = &entry.destination {
-                rules::validate_node_reference(&candidate, node_id)?;
-            }
             entries.push(entry);
-        }
-        if let crate::models::Miscellaneous::Node { node_id } = &input.miscellaneous {
-            rules::validate_node_reference(&candidate, node_id)?;
         }
         let ruleset = crate::models::Ruleset {
             id: id.clone(),
@@ -2809,14 +2787,23 @@ impl AppRuntime {
                 let mut new_ids = HashSet::new();
                 let mut new_public = Vec::new();
                 let mut new_secrets = Vec::new();
-                let mut changed_active_definition = false;
+                let connected = self.engine.lock().active.is_some();
+                let mut update_notice = false;
                 for (node, id) in sources.into_iter().zip(reconciled_ids) {
-                    let definition_changed =
-                        old_defs.get(&id).is_some_and(|old| old != &node.proxy);
-                    if active_refs.contains(&id) && definition_changed {
-                        changed_active_definition = true;
-                    }
-                    if definition_changed {
+                    if let Some(old) = old_defs.get(&id).filter(|old| *old != &node.proxy) {
+                        if connected {
+                            let session = secrets
+                                .last_session
+                                .as_mut()
+                                .context("The connected session record is unavailable.")?;
+                            update_notice |= pin_refreshed_node(
+                                session,
+                                &id,
+                                active_refs.contains(&id),
+                                old,
+                                &node.proxy,
+                            );
+                        }
                         secrets.node_latencies.remove(&id);
                     }
                     new_ids.insert(id.clone());
@@ -2867,7 +2854,6 @@ impl AppRuntime {
                 secrets
                     .node_latencies
                     .retain(|id, _| retained_node_ids.contains(id.as_str()));
-                let update_notice = changed_active_definition;
                 if let Some(service) = candidate
                     .services
                     .iter_mut()
@@ -2880,22 +2866,18 @@ impl AppRuntime {
                     service.last_error = active_note;
                     service.source_host = source.source_host;
                 }
-                if update_notice && self.engine.lock().active.is_some() {
-                    self.engine
-                        .lock()
-                        .pending_reconnect_services
-                        .insert(service_id.to_owned());
+                recompute_counts(&mut candidate);
+                store::save_secrets(&self.paths, &secrets)?;
+                store::save_state(&self.paths, &candidate)?;
+                *self.state.lock() = candidate;
+                *self.secrets.lock() = secrets;
+                if update_notice {
                     self.diagnostics.push(
                         "app",
                         "info",
                         "A selected node was updated by refresh. The connected session keeps its current endpoint until the next reconnect.",
                     );
                 }
-                recompute_counts(&mut candidate);
-                store::save_secrets(&self.paths, &secrets)?;
-                store::save_state(&self.paths, &candidate)?;
-                *self.state.lock() = candidate;
-                *self.secrets.lock() = secrets;
                 self.diagnostics
                     .push("app", "info", "Subscription nodes refreshed.");
             }
@@ -3071,6 +3053,30 @@ impl AppRuntime {
         self.diagnostics.snapshot()
     }
 
+    pub(crate) fn timeout_context(&self) -> Option<(u64, CoreController, String)> {
+        let ruleset_id = {
+            let state = self.state.lock();
+            if !state.timeout_notifications || state.selection.mode != Mode::Rule {
+                return None;
+            }
+            state.selection.ruleset_id.clone()?
+        };
+        let engine = self.engine.lock();
+        let active = engine.active.as_ref()?;
+        if active.mode != Mode::Rule
+            || engine.status != CoreStatus::On
+            || engine.unresolved_owner
+            || engine.unresolved_session.is_some()
+        {
+            return None;
+        }
+        Some((
+            engine.generation,
+            active.core.controller.clone(),
+            ruleset_id,
+        ))
+    }
+
     pub fn current_active(&self) -> Option<ActiveCore> {
         self.engine.lock().active.clone()
     }
@@ -3189,8 +3195,57 @@ fn active_ruleset_uses_group(state: &AppState, group_id: &str) -> bool {
                 ruleset
                     .entries
                     .iter()
-                    .any(|entry| entry.match_group_id == group_id)
+                    .any(|entry| !entry.disabled && entry.match_group_id == group_id)
             })
+}
+
+/// Called only for changed definitions during a connection. Never replace the
+/// original with an intermediate refresh. A provider reverting to it ends the pin.
+fn pin_refreshed_node(
+    session: &mut StoredSession,
+    id: &str,
+    selected: bool,
+    previous: &serde_yaml_ng::Value,
+    refreshed: &serde_yaml_ng::Value,
+) -> bool {
+    if session.pinned_nodes.get(id) == Some(refreshed) {
+        session.pinned_nodes.remove(id);
+        return false;
+    }
+    if !selected || session.pinned_nodes.contains_key(id) {
+        return false;
+    }
+    session.pinned_nodes.insert(id.to_owned(), previous.clone());
+    true
+}
+
+fn pending_reconnect_services(state: &AppState, session: Option<&StoredSession>) -> Vec<String> {
+    let Some(session) = session.filter(|session| !session.pinned_nodes.is_empty()) else {
+        return Vec::new();
+    };
+    let selected = active_node_references(state);
+    let mut services: Vec<_> = state
+        .nodes
+        .iter()
+        .filter(|node| selected.contains(&node.id) && session.pinned_nodes.contains_key(&node.id))
+        .map(|node| node.service_id.clone())
+        .collect();
+    services.sort_unstable();
+    services.dedup();
+    services
+}
+
+/// Live edits and adoption use the connected definitions. A fresh Connect
+/// compiles directly from the saved store, including any refreshed endpoints.
+fn build_session_runtime(
+    state: &AppState,
+    mut secrets: SecretStore,
+    controller: &ControllerConfig,
+) -> Result<rules::CompiledRuntime> {
+    if let Some(session) = secrets.last_session.take() {
+        secrets.nodes.extend(session.pinned_nodes);
+    }
+    rules::build_runtime_yaml(state, &secrets, &state.selection, controller, true)
 }
 
 fn active_node_references(state: &AppState) -> HashSet<String> {
@@ -3207,7 +3262,7 @@ fn active_node_references(state: &AppState) -> HashSet<String> {
         .as_ref()
         .and_then(|id| state.rulesets.iter().find(|ruleset| &ruleset.id == id))
     {
-        for entry in &ruleset.entries {
+        for entry in ruleset.entries.iter().filter(|entry| !entry.disabled) {
             if let crate::models::Destination::Node { node_id } = &entry.destination {
                 ids.insert(node_id.clone());
             }
@@ -3652,6 +3707,98 @@ mod tests {
     }
 
     #[test]
+    fn refreshed_endpoints_survive_live_edits_and_adoption_until_reconnect() {
+        use crate::models::{Miscellaneous, Ruleset};
+        let mut state = AppState::default();
+        let node = public_node("a", "A", "Trojan");
+        let id = node.id.clone();
+        state.nodes.push(node);
+        state.selection.mode = Mode::Rule;
+        state.selection.ruleset_id = Some("r".into());
+        state.rulesets.push(Ruleset {
+            id: "r".into(),
+            name: "Rules".into(),
+            entries: Vec::new(),
+            miscellaneous: Miscellaneous::Node {
+                node_id: id.clone(),
+            },
+        });
+        let controller = ControllerConfig {
+            port: 19000,
+            dns_port: 19001,
+            secret: String::new(),
+        };
+        let definition = |host| parsed_node("a", "A", "Trojan", host).proxy;
+        let original = definition("a.invalid");
+        let intermediate = definition("b.invalid");
+        let latest = definition("c.invalid");
+        let mut secrets = SecretStore::default();
+        secrets.nodes.insert(id.clone(), original.clone());
+        let initial = build_session_runtime(&state, secrets.clone(), &controller).unwrap();
+        let mut session = service_client::stored_session_for("fixture", 1, &controller, None);
+        assert!(pin_refreshed_node(
+            &mut session,
+            &id,
+            active_node_references(&state).contains(&id),
+            &original,
+            &intermediate
+        ));
+        assert!(!pin_refreshed_node(
+            &mut session,
+            &id,
+            true,
+            &intermediate,
+            &latest
+        ));
+        secrets.nodes.insert(id.clone(), latest.clone());
+        secrets.last_session = Some(session);
+        let mut restored: SecretStore =
+            serde_json::from_slice(&serde_json::to_vec(&secrets).unwrap()).unwrap();
+        let adopted = build_session_runtime(&state, restored.clone(), &controller).unwrap();
+        assert!(adopted.yaml == initial.yaml);
+        state.sniffing = !state.sniffing;
+        state.rulesets[0].name = "Updated".into();
+        let edited = build_session_runtime(&state, restored.clone(), &controller).unwrap();
+        assert!(edited.yaml != initial.yaml);
+        assert_eq!(edited.node_fingerprints, initial.node_fingerprints);
+        assert!(update_session_runtime(
+            restored.last_session.as_mut().unwrap(),
+            SessionKind::Active,
+            service_client::runtime_fingerprint(&edited.yaml)
+        ));
+        assert_eq!(
+            pending_reconnect_services(&state, restored.last_session.as_ref()),
+            vec!["svc"]
+        );
+        state.selection.mode = Mode::Global;
+        state.selection.global_node_id = Some(id.clone());
+        let global = build_session_runtime(&state, restored.clone(), &controller).unwrap();
+        assert_eq!(global.node_fingerprints, initial.node_fingerprints);
+        assert!(update_session_runtime(
+            restored.last_session.as_mut().unwrap(),
+            SessionKind::Standby,
+            "standby".into()
+        ));
+        assert!(pending_reconnect_services(&state, restored.last_session.as_ref()).is_empty());
+        let reconnected = build_session_runtime(&state, restored, &controller).unwrap();
+        assert_eq!(
+            reconnected.node_fingerprints[&id],
+            rules::node_definition_fingerprint(&state.nodes[0], &latest).unwrap()
+        );
+    }
+
+    #[test]
+    fn unselected_changes_and_provider_reversions_do_not_leave_pins() {
+        let mut session = service_client::stored_session("fixture", 1);
+        let a = parsed_node("a", "A", "Trojan", "a.invalid").proxy;
+        let b = parsed_node("b", "A", "Trojan", "b.invalid").proxy;
+        assert!(!pin_refreshed_node(&mut session, "other", false, &a, &b));
+        assert!(pin_refreshed_node(&mut session, "selected", true, &a, &b));
+        assert!(!pin_refreshed_node(&mut session, "selected", true, &b, &a));
+        assert!(session.pinned_nodes.is_empty());
+    }
+
+    #[test]
     fn node_refresh_reconciliation_prefers_exact_ids_then_unique_rotations() {
         let old = vec![public_node("old-ref", "Singapore", "Trojan")];
         let exact = reconcile_node_ids(
@@ -3727,6 +3874,7 @@ mod tests {
             id: "saved-rules".into(),
             name: "Saved".into(),
             entries: vec![crate::models::RulesetEntry {
+                disabled: false,
                 id: "saved-entry".into(),
                 match_group_id: "group".into(),
                 name: String::new(),
@@ -3757,6 +3905,11 @@ mod tests {
         assert!(references.contains("rules-node"));
         assert!(references.contains("fallback-node"));
         assert!(references.contains("preset-node"));
+        state.selection.ruleset_id = Some("saved-rules".into());
+        state.rulesets[0].entries[0].disabled = true;
+        assert!(!active_node_references(&state).contains("rules-node"));
+        assert!(referenced_node_ids(&state).contains("rules-node"));
+        assert!(active_node_references(&state).contains("fallback-node"));
     }
 
     #[test]
@@ -3832,15 +3985,32 @@ const TUN_ROUTE_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 const TUN_ROUTE_SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AdoptedCoreKind {
+enum SessionKind {
     Active,
     Standby,
 }
 
-fn adopted_core_kind(tun_enabled: Option<bool>) -> Option<AdoptedCoreKind> {
+fn update_session_runtime(
+    session: &mut StoredSession,
+    kind: SessionKind,
+    fingerprint: String,
+) -> bool {
+    // A verified disconnect ends the pins even if the owned process stays warm.
+    let clear_pins = kind == SessionKind::Standby && !session.pinned_nodes.is_empty();
+    if !clear_pins && session.runtime_fingerprint.as_ref() == Some(&fingerprint) {
+        return false;
+    }
+    if clear_pins {
+        session.pinned_nodes.clear();
+    }
+    session.runtime_fingerprint = Some(fingerprint);
+    true
+}
+
+fn adopted_core_kind(tun_enabled: Option<bool>) -> Option<SessionKind> {
     match tun_enabled {
-        Some(true) => Some(AdoptedCoreKind::Active),
-        Some(false) => Some(AdoptedCoreKind::Standby),
+        Some(true) => Some(SessionKind::Active),
+        Some(false) => Some(SessionKind::Standby),
         None => None,
     }
 }
@@ -4531,11 +4701,8 @@ mod route_class_tests {
 
     #[test]
     fn adoption_classifies_only_a_known_tun_state() {
-        assert_eq!(adopted_core_kind(Some(true)), Some(AdoptedCoreKind::Active));
-        assert_eq!(
-            adopted_core_kind(Some(false)),
-            Some(AdoptedCoreKind::Standby)
-        );
+        assert_eq!(adopted_core_kind(Some(true)), Some(SessionKind::Active));
+        assert_eq!(adopted_core_kind(Some(false)), Some(SessionKind::Standby));
         assert_eq!(adopted_core_kind(None), None);
     }
 

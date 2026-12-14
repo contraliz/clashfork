@@ -134,13 +134,22 @@ mod tests {
     }
 
     #[test]
-    fn legacy_state_without_sniffing_defaults_to_enabled() {
+    fn legacy_state_defaults_to_sniffing_on_and_notifications_off() {
         let dir = tempdir().unwrap();
         let paths = AppPaths::at(dir.path().join("appdata")).unwrap();
         let mut value = serde_json::to_value(AppState::default()).unwrap();
         value.as_object_mut().unwrap().remove("sniffing");
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("timeoutNotifications");
         std::fs::write(&paths.state_file, serde_json::to_vec(&value).unwrap()).unwrap();
         let loaded = load_state(&paths).unwrap();
+        assert!(!loaded.timeout_notifications);
+        let mut enabled = loaded.clone();
+        enabled.timeout_notifications = true;
+        save_state(&paths, &enabled).unwrap();
+        assert!(load_state(&paths).unwrap().timeout_notifications);
         assert!(loaded.sniffing, "existing installs must keep sniffing on");
     }
 
@@ -237,6 +246,7 @@ mod tests {
             name: "Kept".into(),
             entries: vec![
                 RulesetEntry {
+                    disabled: false,
                     id: "e1".into(),
                     match_group_id: "shared".into(),
                     name: String::new(),
@@ -246,6 +256,7 @@ mod tests {
                     },
                 },
                 RulesetEntry {
+                    disabled: false,
                     id: "e2".into(),
                     match_group_id: "shared".into(),
                     name: String::new(),

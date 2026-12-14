@@ -14,6 +14,15 @@ import type {
 } from './types'
 
 const now = () => Math.floor(Date.now() / 1000)
+export function subscribeTimeoutPreview(preview: (notice: { domain: string; rulesetId: string }) => void) {
+  const show = () => {
+    if (state.timeoutNotifications && runtime.vpnActive && state.selection.mode === 'rule' && state.selection.rulesetId) {
+      preview({ domain: 'unmatched.example', rulesetId: state.selection.rulesetId })
+    }
+  }
+  window.addEventListener('clashfork:mock-timeout', show)
+  return () => window.removeEventListener('clashfork:mock-timeout', show)
+}
 const useEmptyRulesetFixture =
   typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('fixture') === 'empty-rulesets'
 const useCompetingTunnelFixture =
@@ -194,6 +203,7 @@ let state: AppState = {
   customAppGroups: customGroups,
   historyPaused: false,
   sniffing: true,
+  timeoutNotifications: false,
 }
 
 if (useGlobalUnselectedFixture) state.selection.globalNodeId = null
@@ -578,6 +588,9 @@ export async function invoke(command: string, args?: Record<string, unknown>): P
             : null
       return delay(snapshot())
     }
+    case 'set_timeout_notifications':
+      state.timeoutNotifications = Boolean(args?.enabled)
+      return delay(snapshot())
     case 'set_sniffing':
       state.sniffing = Boolean(args?.enabled)
       return delay(snapshot())

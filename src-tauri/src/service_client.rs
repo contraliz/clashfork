@@ -318,6 +318,7 @@ pub fn stored_session(token: &str, generation: u64) -> StoredSession {
         controller_secret: None,
         dns_port: None,
         runtime_fingerprint: None,
+        pinned_nodes: Default::default(),
     }
 }
 
@@ -335,6 +336,7 @@ pub fn stored_session_for(
         controller_secret: Some(controller.secret.clone()),
         dns_port: Some(controller.dns_port),
         runtime_fingerprint,
+        pinned_nodes: Default::default(),
     }
 }
 

@@ -30,6 +30,7 @@ export const emptyState = (): AppState => ({
   customAppGroups: [],
   historyPaused: false,
   sniffing: true,
+  timeoutNotifications: false,
 })
 
 export const emptySnapshot = (): Snapshot => ({
@@ -76,6 +77,8 @@ export const api = {
   getSnapshot: () => call<Snapshot>('get_snapshot'),
   setVpn: (enabled: boolean) => call<Snapshot>('set_vpn', { enabled }),
   setSelection: (selection: Selection) => call<Snapshot>('set_selection', { selection }),
+  setTimeoutNotifications: (enabled: boolean) => call<Snapshot>('set_timeout_notifications', { enabled }),
+  finishTimeoutNotice: (add: boolean) => call<void>('finish_timeout_notice', { add }),
   setSniffing: (enabled: boolean) => call<Snapshot>('set_sniffing', { enabled }),
   ensureService: () => call<Snapshot>('ensure_service'),
   previewImport: (input: string) => call<ImportPreview>('preview_import', { input }),
@@ -129,6 +132,20 @@ export async function subscribeErrors(
 ): Promise<UnlistenFn | null> {
   if (!isTauri) return null
   return listen<string>('backend-error', (event) => handler(event.payload))
+}
+
+export type TimeoutDomain = { rulesetId: string; domain: string }
+
+export async function subscribeTimeouts(
+  onAdd: (notice: TimeoutDomain) => void,
+  preview: (notice: TimeoutDomain) => void,
+): Promise<UnlistenFn | null> {
+  if (isTauri) return listen<TimeoutDomain>('add-timeout-domain', event => onAdd(event.payload))
+  if (import.meta.env.DEV && useMock) {
+    const mock = await import('./mock')
+    return mock.subscribeTimeoutPreview(preview)
+  }
+  return null
 }
 
 export async function subscribeNodeTestProgress(

@@ -124,7 +124,7 @@ fn build_menu(app: &AppHandle, runtime: &Arc<AppRuntime>) -> Result<Menu<tauri::
     .map_err(Into::into)
 }
 
-fn show_window(app: &AppHandle) {
+pub(crate) fn show_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();

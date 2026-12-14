@@ -51,6 +51,18 @@ export function SettingsPage({
             onChange={(enabled) => void run('sniffing', () => api.setSniffing(enabled))}
           />
         </div>
+        <div className="setting-row">
+          <div className="setting-copy">
+            <strong>Site timeout notifications</strong>
+            <p className="field-hint">
+              In Rule mode, show a desktop notification when a domain routed by Everything else
+              times out. Choose Add to rule to review it before saving.
+            </p>
+          </div>
+          <Toggle label="Site timeout notifications" checked={state.timeoutNotifications}
+            disabled={busy !== null}
+            onChange={enabled => void run('timeouts', () => api.setTimeoutNotifications(enabled))} />
+        </div>
       </Panel>
 
       <Panel aria-labelledby="settings-service-heading">

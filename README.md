@@ -11,6 +11,15 @@ Clashfork is a Windows 11 desktop client for [Mihomo](https://github.com/MetaCub
 
 **Live Connections** shows current flows. **Logs → Traffic History** keeps sampled app and route usage on this PC. Provider allowance comes from subscription metadata and updates at refresh.
 
+## Editing routes
+
+- Use the search button beside a node picker to filter by service, node name or protocol. **Bulk add** accepts one condition per line and skips duplicates.
+- Turn a rule off to skip it without removing its conditions or destination. **Everything else** stays last. Edits survive page changes in the current app session. Choose **Save** to persist them and apply an active ruleset.
+- Routing JSON with disabled rules uses version 2 so older clients cannot silently enable them. Documents with only enabled rules still use version 1. Both versions require explicit local node mapping on import.
+- A subscription refresh can update a selected node on disk. The connected session keeps its original endpoint through live edits until you reconnect.
+
+**Settings → Site timeout notifications** is off by default. In Rule mode, Clashfork can show a domain for 10 seconds when Mihomo reports a connection timeout on **Everything else**, even while the main window is hidden. **Add to rule** opens the active ruleset and lets you add an exact domain to an existing or new draft rule. Check the destination and save to apply it. Only one notification appears at a time, and repeats for the same domain are suppressed for one minute. Browser-only timeouts and connections without a hostname cannot trigger this notification.
+
 ## Build on Windows x64
 
 Install Node.js, Rust via rustup, and Visual Studio Build Tools with the Desktop development with C++ workload. Rustup selects the version in [rust-toolchain.toml](rust-toolchain.toml).
@@ -20,7 +29,7 @@ npm ci
 npm run build
 ```
 
-The build stages the pinned, checksum-verified Mihomo executable and builds the three Clashfork service binaries before Tauri packages the installer. The expected artifact for version 1.0.14 is `target/release/bundle/nsis/Clashfork_1.0.14_x64-setup.exe`. Installing the bundle requires administrator access to register the fork-owned TUN service.
+The build stages the pinned, checksum-verified Mihomo executable and builds the three Clashfork service binaries before Tauri packages the installer. The expected artifact for version 1.0.15 is `target/release/bundle/nsis/Clashfork_1.0.15_x64-setup.exe`. Installing the bundle requires administrator access to register the fork-owned TUN service.
 
 ## Data and security boundaries
 

@@ -140,6 +140,8 @@ impl Default for Destination {
 pub struct RulesetEntry {
     pub id: String,
     #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
     pub match_group_id: String,
     #[serde(default)]
     pub name: String,
@@ -253,6 +255,8 @@ pub struct AppState {
     pub history_paused: bool,
     #[serde(default = "default_sniffing")]
     pub sniffing: bool,
+    #[serde(default)]
+    pub timeout_notifications: bool,
 }
 
 fn default_schema_version() -> u32 {
@@ -276,6 +280,7 @@ impl Default for AppState {
             custom_app_groups: Vec::new(),
             history_paused: false,
             sniffing: default_sniffing(),
+            timeout_notifications: false,
         }
     }
 }
@@ -396,6 +401,10 @@ pub struct StoredSession {
     /// SHA-256 of the YAML last staged into the running core.
     #[serde(default)]
     pub runtime_fingerprint: Option<String>,
+    /// Original definitions of selected nodes changed by refresh. Kept only in
+    /// the protected session record so adoption can restore the same endpoints.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pinned_nodes: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -492,6 +501,7 @@ mod stored_session_tests {
         assert_eq!(session.controller_secret, None);
         assert_eq!(session.dns_port, None);
         assert_eq!(session.runtime_fingerprint, None);
+        assert!(session.pinned_nodes.is_empty());
     }
 
     #[test]
@@ -503,6 +513,7 @@ mod stored_session_tests {
             controller_secret: Some("controller-secret".into()),
             dns_port: Some(19198),
             runtime_fingerprint: Some("runtime-hash".into()),
+            pinned_nodes: Default::default(),
         };
         let decoded: StoredSession =
             serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();

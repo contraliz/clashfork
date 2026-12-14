@@ -22,6 +22,7 @@ mod single_instance;
 mod single_instance;
 mod store;
 mod subscription;
+mod timeouts;
 mod tray;
 
 use tauri::Manager;
@@ -47,6 +48,8 @@ pub fn run() {
             commands::set_vpn,
             commands::set_selection,
             commands::set_sniffing,
+            timeouts::set_timeout_notifications,
+            timeouts::finish_timeout_notice,
             commands::ensure_service,
             commands::preview_import,
             commands::cancel_import,

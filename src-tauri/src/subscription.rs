@@ -3129,6 +3129,7 @@ mod tests {
             id: "r1".into(),
             name: "AI".into(),
             entries: vec![RulesetEntry {
+                disabled: false,
                 id: "e1".into(),
                 match_group_id: "g1".into(),
                 name: String::new(),

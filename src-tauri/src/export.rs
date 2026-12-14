@@ -87,7 +87,7 @@ pub fn validate_routing_export(contents: &str) -> Result<Value> {
     if object.get("format").and_then(Value::as_str) != Some("clashfork-routing") {
         bail!("The routing export has an unsupported format.");
     }
-    if object.get("version").and_then(Value::as_u64) != Some(1) {
+    if !matches!(object.get("version").and_then(Value::as_u64), Some(1 | 2)) {
         bail!("The routing export has an unsupported version.");
     }
     match object.get("type").and_then(Value::as_str) {
@@ -232,6 +232,10 @@ mod tests {
 
         let rule = r#"{"format":"clashfork-routing","version":1,"type":"rule","rule":{"name":"One","conditions":[{"kind":"domain","value":"qa.example"}],"destination":{"kind":"direct"}}}"#;
         validate_routing_export(rule).unwrap();
+        validate_routing_export(
+            r#"{"format":"clashfork-routing","version":2,"type":"rule","rule":{"disabled":true}}"#,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -243,7 +247,7 @@ mod tests {
         );
         assert!(
             validate_routing_export(
-                r#"{"format":"clashfork-routing","version":2,"type":"rule","rule":{}}"#
+                r#"{"format":"clashfork-routing","version":3,"type":"rule","rule":{}}"#
             )
             .is_err()
         );

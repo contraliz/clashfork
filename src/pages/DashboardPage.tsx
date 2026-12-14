@@ -8,6 +8,7 @@ import {
   rateScaleFromIndex,
   rateScaleIndex,
 } from '../lib/rateChart'
+import { NodeSelect } from '../components/NodeSelect'
 import { SelectedNodeLatency } from '../components/NodeLatency'
 import { formatRate } from '../lib/format'
 import type { Mode, Snapshot } from '../types'
@@ -235,29 +236,17 @@ export function DashboardPage({ snapshot, onSnapshot, onError }: Props) {
                   </select>
                 </Field>
               ) : (
-                <Field label="Node" className="picker-field">
-                  <select
-                    aria-label="Node"
+                <div className="field picker-field">
+                  <span className="field-label">Node</span>
+                  <NodeSelect
+                    label="Node"
+                    nodes={state.nodes}
                     value={state.selection.globalNodeId ?? ''}
                     disabled={busy !== null || state.nodes.length === 0}
-                    onChange={(event) => changeSelection({ globalNodeId: event.target.value || null })}
-                  >
-                    {selectedGlobalNode?.missing ? (
-                      <option value={selectedGlobalNode.id} disabled>{selectedGlobalNode.displayName} · Missing</option>
-                    ) : null}
-                    <option value="">Select a node</option>
-                    {groupNodesByService(state.nodes).map(([serviceId, nodes]) => (
-                      <optgroup key={serviceId} label={nodes[0].serviceTitle}>
-                        {nodes.filter((node) => !node.missing).map((node) => (
-                          <option key={node.id} value={node.id}>
-                            {node.displayName} · {node.protocol}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ))}
-                  </select>
+                    onChange={value => changeSelection({ globalNodeId: value || null })}
+                  />
                   <SelectedNodeLatency node={selectedGlobalNode} now={now} />
-                </Field>
+                </div>
               )}
             </div>
             {missingSelection ? (
@@ -409,25 +398,22 @@ export function DashboardPage({ snapshot, onSnapshot, onError }: Props) {
             </>
           }
         >
-          <Field label={pendingMode === 'rule' ? 'Ruleset' : 'Node'}>
-            <select
-              data-autofocus
-              aria-label={pendingMode === 'rule' ? 'Ruleset' : 'Node'}
-              value={pendingDestination}
-              onChange={(event) => setPendingDestination(event.target.value)}
-            >
-              <option value="">{pendingMode === 'rule' ? 'Select a ruleset' : 'Select a node'}</option>
-              {pendingMode === 'rule'
-                ? state.rulesets.map((ruleset) => (
-                    <option key={ruleset.id} value={ruleset.id}>{ruleset.name}</option>
-                  ))
-                : groupNodesByService(state.nodes.filter((node) => !node.missing)).map(([serviceId, nodes]) => (
-                    <optgroup key={serviceId} label={nodes[0].serviceTitle}>
-                      {nodes.map((node) => <option key={node.id} value={node.id}>{node.displayName}</option>)}
-                    </optgroup>
-                  ))}
-            </select>
-          </Field>
+          {pendingMode === 'rule' ? (
+            <Field label="Ruleset">
+              <select data-autofocus aria-label="Ruleset" value={pendingDestination}
+                onChange={event => setPendingDestination(event.target.value)}>
+                <option value="">Select a ruleset</option>
+                {state.rulesets.map(ruleset => (
+                  <option key={ruleset.id} value={ruleset.id}>{ruleset.name}</option>
+                ))}
+              </select>
+            </Field>
+          ) : (
+            <div className="field">
+              <span className="field-label">Node</span>
+              <NodeSelect autoFocus label="Node" nodes={state.nodes} value={pendingDestination} onChange={setPendingDestination} />
+            </div>
+          )}
           {pendingMode === 'global' ? <SelectedNodeLatency node={pendingGlobalNode} now={now} /> : null}
           {pendingMode === 'rule' && state.rulesets.length === 0 ? (
             <p className="field-hint">Create a ruleset on the Rulesets page.</p>
@@ -474,14 +460,4 @@ export function DashboardPage({ snapshot, onSnapshot, onError }: Props) {
       ) : null}
     </div>
   )
-}
-
-function groupNodesByService(nodes: Snapshot['state']['nodes']): Array<[string, Snapshot['state']['nodes']]> {
-  const grouped = new Map<string, Snapshot['state']['nodes']>()
-  for (const node of nodes) {
-    const list = grouped.get(node.serviceId) ?? []
-    list.push(node)
-    grouped.set(node.serviceId, list)
-  }
-  return [...grouped.entries()]
 }

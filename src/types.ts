@@ -86,6 +86,7 @@ export interface MatchGroup {
 
 export interface RulesetEntry {
   id: string
+  disabled?: boolean
   matchGroupId: string
   name: string
   conditions: MatchCondition[]
@@ -141,6 +142,7 @@ export interface AppState {
   customAppGroups: CustomAppGroup[]
   historyPaused: boolean
   sniffing: boolean
+  timeoutNotifications: boolean
 }
 
 export interface Snapshot {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
-import { api, emptySnapshot, subscribeErrors, subscribeSnapshots } from './api'
+import { api, emptySnapshot, subscribeErrors, subscribeSnapshots, subscribeTimeouts, type TimeoutDomain } from './api'
+import { TimeoutToast } from './components/TimeoutToast'
 import { Sidebar, type Page } from './components/Sidebar'
 import { Titlebar } from './components/Titlebar'
 import { Banner } from './components/ui'
@@ -8,7 +9,7 @@ import { ConnectionsPage } from './pages/ConnectionsPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { LogsPage } from './pages/LogsPage'
 import { NodesPage } from './pages/NodesPage'
-import { RulesetsPage } from './pages/RulesetsPage'
+import { RulesetsPage, useRuleDrafts } from './pages/RulesetsPage'
 import { SettingsPage } from './pages/SettingsPage'
 import type { Snapshot } from './types'
 
@@ -26,6 +27,27 @@ function App() {
   const [snapshot, setSnapshot] = useState<Snapshot>(() => emptySnapshot())
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const ruleDrafts = useRuleDrafts()
+  const [preview, setPreview] = useState<TimeoutDomain | null>(null)
+  const { select, setTimeoutRequest } = ruleDrafts
+  const addTimeoutDomain = useCallback((notice: TimeoutDomain) => {
+    select(notice.rulesetId)
+    setTimeoutRequest(notice)
+    setPage('rulesets')
+  }, [select, setTimeoutRequest])
+  useEffect(() => {
+    const subscription = subscribeTimeouts(addTimeoutDomain, setPreview)
+    return () => { void subscription.then(stop => stop?.()) }
+  }, [addTimeoutDomain])
+  useEffect(() => {
+    if (!preview) return
+    if (!snapshot.state.timeoutNotifications || !snapshot.runtime.vpnActive) {
+      setPreview(null)
+      return
+    }
+    const timer = window.setTimeout(() => setPreview(null), 10000)
+    return () => window.clearTimeout(timer)
+  }, [preview, snapshot.state.timeoutNotifications, snapshot.runtime.vpnActive])
   useRateRecorder(snapshot.runtime.vpnActive)
 
   const reload = useCallback(async () => {
@@ -82,7 +104,7 @@ function App() {
       <NodesPage snapshot={snapshot} onSnapshot={updateSnapshot} onError={reportError} />
     ),
     rulesets: (
-      <RulesetsPage snapshot={snapshot} onSnapshot={updateSnapshot} onError={reportError} />
+      <RulesetsPage editor={ruleDrafts} snapshot={snapshot} onSnapshot={updateSnapshot} onError={reportError} />
     ),
     connections: <ConnectionsPage snapshot={snapshot} />,
     logs: (
@@ -106,6 +128,12 @@ function App() {
         {loading ? <div className="loading-shell" aria-label="Loading Clashfork" /> : null}
         <div className={loading ? 'page is-loading' : 'page'}>{activePage}</div>
       </main>
+      {import.meta.env.DEV && preview && <div className="timeout-preview">
+        <TimeoutToast domain={preview.domain} onFinish={add => {
+          setPreview(null)
+          if (add) addTimeoutDomain(preview)
+        }} />
+      </div>}
     </div>
   )
 }

@@ -41,6 +41,17 @@ impl CoreController {
         Ok(response)
     }
 
+    pub async fn warning_stream(&self) -> Result<reqwest::Response> {
+        // The regular controller timeout would end a quiet stream every eight seconds.
+        let request = self
+            .client
+            .get(format!("{}/logs?level=warning", self.base))
+            .bearer_auth(&self.secret)
+            .send();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(4), request).await??;
+        Ok(response.error_for_status()?)
+    }
+
     pub async fn connections(&self) -> Result<Value> {
         let response = self.request(reqwest::Method::GET, "/connections").await?;
         if !response.status().is_success() {

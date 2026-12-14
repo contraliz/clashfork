@@ -50,6 +50,8 @@ pub fn rule_match_key(rule: &str, payload: &str) -> String {
         .filter(|character| character.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect();
+    // Stock Mihomo reports both IP-CIDR and IP-CIDR6 as IPCIDR in /connections.
+    let kind = if kind == "ipcidr6" { "ipcidr" } else { &kind };
     format!("{kind}|{}", payload.trim().to_ascii_lowercase())
 }
 
@@ -302,7 +304,9 @@ pub fn validate_ruleset(ruleset: &Ruleset, state: &AppState) -> Result<()> {
             conditions: conditions.clone(),
         };
         validate_match_group(&group)?;
-        if let Destination::Node { node_id } = &entry.destination {
+        if !entry.disabled
+            && let Destination::Node { node_id } = &entry.destination
+        {
             validate_node_reference(state, node_id)?;
         }
     }
@@ -376,19 +380,21 @@ pub fn active_summary(state: &AppState, selection: &Selection) -> Result<String>
     }
 }
 
-fn matcher(kind: ConditionKind, value: &str) -> String {
-    match kind {
-        ConditionKind::ProcessName => format!("PROCESS-NAME,{value}"),
-        ConditionKind::ProcessPath => format!("PROCESS-PATH,{value}"),
-        ConditionKind::Domain => format!("DOMAIN,{value}"),
-        ConditionKind::DomainSuffix => format!("DOMAIN-SUFFIX,{value}"),
-        ConditionKind::Ipv4Cidr => format!("IP-CIDR,{value},no-resolve"),
-        ConditionKind::Ipv6Cidr => format!("IP-CIDR6,{value},no-resolve"),
+/// A node match is immediately followed by the same matcher rejecting. Stock Mihomo continues
+/// after a node that cannot carry UDP; the reject is reached only on that fall-through path.
+fn emit_match(
+    rules: &mut Vec<String>,
+    matcher: &str,
+    target: &str,
+    node_target: bool,
+    options: &str,
+) {
+    rules.push(format!("{matcher},{target}{options}"));
+    if node_target {
+        rules.push(format!("{matcher},REJECT{options}"));
     }
 }
 
-/// A node match is immediately followed by the same matcher rejecting. Stock Mihomo continues
-/// after a node that cannot carry UDP; the reject is reached only on that fall-through path.
 fn compile_conditions(
     conditions: &[MatchCondition],
     target: &str,
@@ -397,11 +403,12 @@ fn compile_conditions(
 ) -> Result<()> {
     for condition in conditions {
         let value = validate_condition(condition)?;
-        let base = matcher(condition.kind, &value);
-        rules.push(format!("{base},{target}"));
-        if node_target {
-            rules.push(format!("{base},REJECT"));
-        }
+        let matcher = format!("{},{value}", condition_rule_type(condition.kind));
+        let options = match condition.kind {
+            ConditionKind::Ipv4Cidr | ConditionKind::Ipv6Cidr => ",no-resolve",
+            _ => "",
+        };
+        emit_match(rules, &matcher, target, node_target, options);
     }
     Ok(())
 }
@@ -426,7 +433,7 @@ fn compile_policy(
                 .collect();
             let mut rules = Vec::new();
             let mut attributions = RuleAttributionMap::new();
-            for entry in &ruleset.entries {
+            for entry in ruleset.entries.iter().filter(|entry| !entry.disabled) {
                 let conditions = if entry.conditions.is_empty() {
                     &state
                         .match_groups
@@ -491,15 +498,20 @@ fn compile_policy(
                     node.core_name.clone()
                 }
             };
-            add_rule_attribution(
-                &mut attributions,
-                "MATCH",
-                "",
-                &RuleAttribution {
-                    rule_id: format!("{}:__everything_else__", ruleset.id),
-                    label: "Everything else".to_owned(),
-                },
-            );
+            let fallback = RuleAttribution {
+                rule_id: format!("{}:__everything_else__", ruleset.id),
+                label: "Everything else".to_owned(),
+            };
+            if matches!(
+                ruleset.miscellaneous,
+                crate::models::Miscellaneous::Node { .. }
+            ) {
+                // A skipped final MATCH would fall through to DIRECT. Handle UDP
+                // explicitly first, leaving MATCH last for all other traffic.
+                emit_match(&mut rules, "NETWORK,udp", &catch_all_target, true, "");
+                add_rule_attribution(&mut attributions, "NETWORK", "udp", &fallback);
+            }
+            add_rule_attribution(&mut attributions, "MATCH", "", &fallback);
             rules.push(format!("MATCH,{catch_all_target}"));
             Ok((rules, attributions))
         }
@@ -919,6 +931,7 @@ mod tests {
                 id: "ruleset-1".into(),
                 name: "AI".into(),
                 entries: vec![RulesetEntry {
+                    disabled: false,
                     id: "entry-1".into(),
                     match_group_id: "group-1".into(),
                     name: String::new(),
@@ -938,6 +951,7 @@ mod tests {
             custom_app_groups: vec![],
             history_paused: false,
             sniffing: true,
+            timeout_notifications: false,
         };
         let mut secrets = SecretStore::default();
         let mut first = Mapping::new();
@@ -966,6 +980,7 @@ mod tests {
         let (mut state, _, selection) = base();
         state.rulesets[0].entries = vec![
             RulesetEntry {
+                disabled: false,
                 id: "entry-google".into(),
                 match_group_id: String::new(),
                 name: "Google".into(),
@@ -979,6 +994,7 @@ mod tests {
                 },
             },
             RulesetEntry {
+                disabled: false,
                 id: "entry-youtube".into(),
                 match_group_id: String::new(),
                 name: "YouTube".into(),
@@ -992,6 +1008,7 @@ mod tests {
                 },
             },
             RulesetEntry {
+                disabled: false,
                 id: "entry-direct".into(),
                 match_group_id: String::new(),
                 name: "Local direct".into(),
@@ -1038,6 +1055,7 @@ mod tests {
         );
 
         state.rulesets[0].entries.push(RulesetEntry {
+            disabled: false,
             id: "entry-google-duplicate".into(),
             match_group_id: String::new(),
             name: "Google duplicate".into(),
@@ -1058,6 +1076,31 @@ mod tests {
                 .is_none(),
             "duplicate emitted conditions must stay unattributed"
         );
+    }
+
+    #[test]
+    fn disabled_rules_keep_their_definition_but_do_not_route_or_claim_traffic() {
+        let (mut state, _, selection) = base();
+        let entry = &mut state.rulesets[0].entries[0];
+        let mut legacy = serde_json::to_value(&*entry).unwrap();
+        legacy.as_object_mut().unwrap().remove("disabled");
+        assert!(
+            !serde_json::from_value::<RulesetEntry>(legacy)
+                .unwrap()
+                .disabled
+        );
+        entry.disabled = true;
+        let stored = serde_json::to_vec(&*entry).unwrap();
+        *entry = serde_json::from_slice(&stored).unwrap();
+        state.nodes[0].missing = true;
+        let (rules, map) = compile_policy(&state, &selection).unwrap();
+        assert_eq!(rules, vec!["MATCH,DIRECT"]);
+        assert_eq!(map.len(), 1);
+        state.rulesets[0].entries[0].disabled = false;
+        assert!(selection_is_valid(&state, &selection).is_err());
+        state.nodes[0].missing = false;
+        let (rules, _) = compile_policy(&state, &selection).unwrap();
+        assert_eq!(rules[0], "PROCESS-NAME,ChatGPT.exe,cf_node_1");
     }
 
     #[test]
@@ -1093,6 +1136,7 @@ mod tests {
         state.rulesets[0].entries.insert(
             0,
             RulesetEntry {
+                disabled: false,
                 id: "entry-2".into(),
                 match_group_id: "group-2".into(),
                 name: String::new(),
@@ -1105,27 +1149,98 @@ mod tests {
         assert_eq!(rules.last().unwrap(), "MATCH,DIRECT");
     }
 
+    fn cidr_conditions() -> Vec<MatchCondition> {
+        vec![
+            MatchCondition {
+                id: "v4".into(),
+                kind: ConditionKind::Ipv4Cidr,
+                value: "192.0.2.0/24".into(),
+            },
+            MatchCondition {
+                id: "v6".into(),
+                kind: ConditionKind::Ipv6Cidr,
+                value: "2001:db8::/32".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn cidr_options_follow_the_destination_including_udp_guards() {
+        let (mut state, _, selection) = base();
+        state.rulesets[0].entries[0].conditions = cidr_conditions();
+        let (_, attributions) = compile_policy(&state, &selection).unwrap();
+        let ipv6 = &attributions[&rule_match_key("IPCIDR", "2001:db8::/32")];
+        assert!(ipv6.is_some());
+        assert_eq!(
+            ipv6,
+            &attributions[&rule_match_key("IPCIDR", "192.0.2.0/24")]
+        );
+        for (destination, expected) in [
+            (
+                Destination::Direct,
+                vec![
+                    "IP-CIDR,192.0.2.0/24,DIRECT,no-resolve",
+                    "IP-CIDR6,2001:db8::/32,DIRECT,no-resolve",
+                    "MATCH,DIRECT",
+                ],
+            ),
+            (
+                Destination::Block,
+                vec![
+                    "IP-CIDR,192.0.2.0/24,REJECT,no-resolve",
+                    "IP-CIDR6,2001:db8::/32,REJECT,no-resolve",
+                    "MATCH,DIRECT",
+                ],
+            ),
+            (
+                Destination::Node {
+                    node_id: "node-1".into(),
+                },
+                vec![
+                    "IP-CIDR,192.0.2.0/24,cf_node_1,no-resolve",
+                    "IP-CIDR,192.0.2.0/24,REJECT,no-resolve",
+                    "IP-CIDR6,2001:db8::/32,cf_node_1,no-resolve",
+                    "IP-CIDR6,2001:db8::/32,REJECT,no-resolve",
+                    "MATCH,DIRECT",
+                ],
+            ),
+        ] {
+            state.rulesets[0].entries[0].destination = destination;
+            assert_eq!(compile_rule_lines(&state, &selection).unwrap(), expected);
+        }
+    }
+
     #[test]
     fn empty_rulesets_accept_and_compile_explicit_miscellaneous_actions() {
         let (mut state, _, selection) = base();
         state.rulesets[0].entries.clear();
 
         for (miscellaneous, expected) in [
-            (Miscellaneous::Direct, "MATCH,DIRECT"),
-            (Miscellaneous::Block, "MATCH,REJECT"),
+            (Miscellaneous::Direct, vec!["MATCH,DIRECT"]),
+            (Miscellaneous::Block, vec!["MATCH,REJECT"]),
             (
                 Miscellaneous::Node {
                     node_id: "node-2".into(),
                 },
-                "MATCH,cf_node_2",
+                vec![
+                    "NETWORK,udp,cf_node_2",
+                    "NETWORK,udp,REJECT",
+                    "MATCH,cf_node_2",
+                ],
             ),
         ] {
             state.rulesets[0].miscellaneous = miscellaneous;
             selection_is_valid(&state, &selection).unwrap();
-            assert_eq!(
-                compile_rule_lines(&state, &selection).unwrap(),
-                vec![expected]
-            );
+            let (rules, attributions) = compile_policy(&state, &selection).unwrap();
+            assert_eq!(rules, expected);
+            let udp = attributions.get(&rule_match_key("Network", "udp"));
+            if rules.len() > 1 {
+                let fallback = attributions[&rule_match_key("Match", "")].as_ref().unwrap();
+                assert_eq!(fallback.label, "Everything else");
+                assert_eq!(udp.unwrap().as_ref(), Some(fallback));
+            } else {
+                assert!(udp.is_none());
+            }
         }
     }
 
@@ -1526,8 +1641,111 @@ mod tests {
 
     #[test]
     #[ignore = "requires the bundled Mihomo executable"]
+    fn stock_mihomo_proxy_fallback_never_sends_udp_direct() {
+        use std::{
+            net::UdpSocket,
+            process::{Command, Stdio},
+            time::{Duration, Instant},
+        };
+
+        let (mut state, _, selection) = base();
+        state.rulesets[0].entries.clear();
+        state.rulesets[0].miscellaneous = Miscellaneous::Node {
+            node_id: "node-2".into(),
+        };
+        let rules = compile_rule_lines(&state, &selection)
+            .unwrap()
+            .join("\n  - ");
+        let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join(CORE_FILE_NAME);
+
+        // A loopback-only tunnel feeds the generated rules without a TUN device.
+        // Require a positive routing decision even for REJECT so a dead core can't pass.
+        for udp in [false, true] {
+            let bind = || UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+            let direct = bind();
+            let proxy = bind();
+            let sender = bind();
+            let listener = bind();
+            let address = listener.local_addr().unwrap();
+            let scratch = tempfile::tempdir().unwrap();
+            let config = format!(
+                "mode: rule
+allow-lan: false
+tunnels:
+  - network: [udp]
+    address: {address}
+    target: {}
+proxies:
+  - name: cf_node_2
+    type: ss
+    server: 127.0.0.1
+    port: {}
+    cipher: aes-128-gcm
+    password: '{}'
+    udp: {udp}
+rules:
+  - {rules}\n",
+                direct.local_addr().unwrap(),
+                proxy.local_addr().unwrap().port(),
+                uuid::Uuid::new_v4(),
+            );
+            let file =
+                crate::paths::private_temp_file(scratch.path(), "udp", config.as_bytes()).unwrap();
+            let log = scratch.path().join("routing.log");
+            let mut command = Command::new(&core);
+            command
+                .arg("-d")
+                .arg(scratch.path())
+                .arg("-f")
+                .arg(file)
+                .stdout(std::fs::File::create(&log).unwrap())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x0800_0000);
+            }
+            drop(listener);
+            let mut child = command.spawn().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let expected = if udp {
+                "using cf_node_2"
+            } else {
+                "using REJECT"
+            };
+            let mut matched = false;
+            while Instant::now() < deadline {
+                let _ = sender.send_to(b"fixture", address);
+                std::thread::sleep(Duration::from_millis(50));
+                if std::fs::read_to_string(&log).is_ok_and(|log| {
+                    log.lines()
+                        .any(|line| line.contains("[UDP]") && line.contains(expected))
+                }) {
+                    matched = true;
+                    break;
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(matched, "missing UDP routing decision for udp={udp}");
+            let mut packet = [0; 2048];
+            for socket in [&direct, &proxy] {
+                socket.set_nonblocking(true).unwrap();
+            }
+            assert_eq!(
+                direct.recv(&mut packet).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert_eq!(proxy.recv(&mut packet).is_ok(), udp);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the bundled Mihomo executable"]
     fn stock_mihomo_validates_rule_and_global_configs() {
-        let (state, secrets, rule) = base();
+        let (mut state, secrets, rule) = base();
         let global = Selection {
             mode: Mode::Global,
             ruleset_id: None,
@@ -1542,9 +1760,24 @@ mod tests {
             .join("resources")
             .join(CORE_FILE_NAME);
         let scratch = tempfile::tempdir().unwrap();
-        for selection in [rule, global] {
+        for selection in [rule.clone(), global] {
             let config =
                 build_runtime_yaml(&state, &secrets, &selection, &controller, true).unwrap();
+            validate_with_core(&core, scratch.path(), &config.yaml).unwrap();
+        }
+        state.rulesets[0].entries[0].conditions = cidr_conditions();
+        state.rulesets[0].miscellaneous = Miscellaneous::Node {
+            node_id: "node-2".into(),
+        };
+        for destination in [
+            Destination::Direct,
+            Destination::Block,
+            Destination::Node {
+                node_id: "node-1".into(),
+            },
+        ] {
+            state.rulesets[0].entries[0].destination = destination;
+            let config = build_runtime_yaml(&state, &secrets, &rule, &controller, true).unwrap();
             validate_with_core(&core, scratch.path(), &config.yaml).unwrap();
         }
         let standby = build_standby_yaml(&controller).unwrap();
