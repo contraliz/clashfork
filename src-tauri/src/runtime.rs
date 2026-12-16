@@ -109,6 +109,7 @@ pub struct AppRuntime {
     pub state: Mutex<AppState>,
     pub secrets: Mutex<SecretStore>,
     pub(crate) timeout_notice: Mutex<Option<crate::timeouts::Notice>>,
+    pub(crate) available_update: Mutex<Option<crate::updates::PendingUpdate>>,
     pub previews: Mutex<HashMap<String, PendingImport>>,
     pub engine: Mutex<EngineState>,
     pub live: Mutex<LiveState>,
@@ -175,6 +176,7 @@ impl AppRuntime {
             state: Mutex::new(state),
             secrets: Mutex::new(secrets),
             timeout_notice: Mutex::new(None),
+            available_update: Mutex::new(None),
             previews: Mutex::new(HashMap::new()),
             engine: Mutex::new(EngineState::default()),
             live: Mutex::new(LiveState::default()),
@@ -253,6 +255,7 @@ impl AppRuntime {
                     Vec::new()
                 },
                 recovery_pending,
+                available_update: self.available_update.lock().as_ref().map(|u| u.view()),
             },
         }
     }
@@ -1988,6 +1991,12 @@ impl AppRuntime {
         self.quit_requested.store(true, Ordering::SeqCst);
         let _guard = self.apply_gate.lock().await;
         let _sample_guard = self.sample_gate.write().await;
+        self.stop_owned_core().await;
+        self.paths.cleanup_runtime();
+    }
+
+    /// Caller holds the apply and sampling gates through shutdown or update handoff.
+    pub(crate) async fn stop_owned_core(&self) -> bool {
         let (active, standby, unresolved_session, unresolved_owner) = {
             let engine = self.engine.lock();
             (
@@ -2056,7 +2065,7 @@ impl AppRuntime {
             engine.unresolved_owner = false;
             engine.status = CoreStatus::Off;
         }
-        self.paths.cleanup_runtime();
+        stopped
     }
 
     pub async fn commit_mutation(
@@ -3102,6 +3111,8 @@ async fn startup_service_probe(runtime: Arc<AppRuntime>) {
     runtime.refresh_tunnel_advisory();
     runtime.emit_snapshot();
     crate::tray::refresh(&runtime).ok();
+    drop(_gate);
+    tauri::async_runtime::spawn(crate::updates::watch(runtime));
 }
 
 async fn service_monitor_loop(runtime: Arc<AppRuntime>) {

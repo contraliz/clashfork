@@ -28,8 +28,15 @@ pub fn acquire() -> bool {
     else {
         return false;
     };
-    if file.try_lock_exclusive().is_err() {
-        return false;
+    // LaunchServices can start the replacement just before the previous process exits.
+    for attempt in 0..=20 {
+        match file.try_lock_exclusive() {
+            Ok(()) => return INSTANCE_LOCK.set(file).is_ok(),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && attempt < 20 => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => return false,
+        }
     }
-    INSTANCE_LOCK.set(file).is_ok()
+    false
 }

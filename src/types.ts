@@ -120,6 +120,11 @@ export interface CustomAppGroup {
   apps: string[]
 }
 
+export interface AppUpdate {
+  version: string
+  phase: 'available' | 'downloading' | 'downloadFailed' | 'ready' | 'installing' | 'installFailed' | 'stopFailed'
+}
+
 export interface RuntimeView {
   vpnActive: boolean
   coreStatus: CoreStatus
@@ -130,6 +135,7 @@ export interface RuntimeView {
   competingTunnel: boolean
   pendingReconnectServices: string[]
   recoveryPending: boolean
+  availableUpdate: AppUpdate | null
 }
 
 export interface AppState {

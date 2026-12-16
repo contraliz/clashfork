@@ -310,6 +310,7 @@ pub struct RuntimeView {
     /// A previous service-owned session exists but is not yet verified or cleaned up.
     #[serde(default)]
     pub recovery_pending: bool,
+    pub available_update: Option<crate::updates::UpdateView>,
 }
 
 impl Default for RuntimeView {
@@ -327,6 +328,7 @@ impl Default for RuntimeView {
             competing_tunnel: false,
             pending_reconnect_services: Vec::new(),
             recovery_pending: false,
+            available_update: None,
         }
     }
 }

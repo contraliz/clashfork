@@ -11,6 +11,14 @@ Clashfork is a Windows 11 desktop client for [Mihomo](https://github.com/MetaCub
 
 **Live Connections** shows current flows. **Logs → Traffic History** keeps sampled app and route usage on this PC. Provider allowance comes from subscription metadata and updates at refresh.
 
+## App updates
+
+Starting with 1.0.16, Clashfork checks the latest [GitHub release](https://github.com/contraliz/clashfork/releases/latest) at startup and every six hours, including while in the tray. Failed checks retry after 30 minutes. Older clients need one manual upgrade.
+
+Choose **Update** to download and verify the new version in the background. Save any edits, then choose **Restart now**. Clashfork stops its VPN, applies the signed package and reopens. Windows may ask for administrator approval to update the service. Reconnect the VPN when ready.
+
+**Later** keeps the verified update on disk. Restart from **Settings** or quit from the tray and reopen Clashfork to finish. Closing the window only hides it. If Clashfork recovers a running or uncertain VPN session, it waits for an explicit restart. A cancelled installation can be retried without downloading again.
+
 ## Editing routes
 
 - Use the search button beside a node picker to filter by service, node name or protocol. **Bulk add** accepts one condition per line and skips duplicates.
@@ -29,7 +37,14 @@ npm ci
 npm run build
 ```
 
-The build stages the pinned, checksum-verified Mihomo executable and builds the three Clashfork service binaries before Tauri packages the installer. The expected artifact for version 1.0.15 is `target/release/bundle/nsis/Clashfork_1.0.15_x64-setup.exe`. Installing the bundle requires administrator access to register the fork-owned TUN service.
+The build stages the pinned, checksum-verified Mihomo executable and builds the three Clashfork service binaries before Tauri packages the installer. The expected artifact for version 1.0.16 is `target/release/bundle/nsis/Clashfork_1.0.16_x64-setup.exe`. Installing the bundle requires administrator access to register the fork-owned TUN service.
+
+## Publishing in-app updates
+
+1. Build Windows and macOS from the same version and commit. Copy the Windows setup executable and the universal `.app.tar.gz` from the macOS workflow into a release directory. The DMG is for manual installs.
+2. Run `npm run sign:updates -- <release-directory>` on the signing machine. For a Windows-only release append `--windows-only`. The script uses `~/.tauri/clashfork/updater.key` or `TAURI_SIGNING_PRIVATE_KEY_PATH`, and checks the adjacent `.pub` against the key in `tauri.conf.json`. Keep the private key backed up securely outside the repository. Changing the key without a migration prevents existing installations from accepting updates.
+3. Set `CLASHFORK_UPDATE_ARTIFACTS` to the absolute release directory and run `cargo test --locked -p clashfork --test signed_update -- --ignored` to verify the current platform package and test rejection of tampering without installing anything.
+4. Upload the generated `latest.json`, the exact signed setup executable and app archive, and the manual DMG to the same draft GitHub release tagged `v<version>`. Publish it as the latest stable release when all assets are present. Signatures are embedded in the manifest. Never publish the private key.
 
 ## Data and security boundaries
 

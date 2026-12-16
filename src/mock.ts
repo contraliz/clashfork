@@ -226,6 +226,8 @@ const runtime: Snapshot['runtime'] = {
   competingTunnel: useCompetingTunnelFixture,
   pendingReconnectServices: [],
   recoveryPending: useRecoveryPendingFixture,
+  availableUpdate: typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('fixture') === 'update'
+    ? { version: '1.1.0', phase: 'available' } : null,
 }
 
 function snapshot(): Snapshot {
@@ -287,6 +289,12 @@ export async function invoke(command: string, args?: Record<string, unknown>): P
   }
   switch (command) {
     case 'get_snapshot':
+      return delay(snapshot())
+    case 'download_update':
+      runtime.availableUpdate = { version: '1.1.0', phase: 'ready' }
+      return delay(snapshot())
+    case 'restart_for_update':
+      runtime.availableUpdate = null
       return delay(snapshot())
     case 'set_vpn': {
       const enabled = Boolean(args?.enabled)

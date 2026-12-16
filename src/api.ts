@@ -46,6 +46,7 @@ export const emptySnapshot = (): Snapshot => ({
     competingTunnel: false,
     pendingReconnectServices: [],
     recoveryPending: false,
+    availableUpdate: null,
   },
 })
 
@@ -75,6 +76,8 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
 
 export const api = {
   getSnapshot: () => call<Snapshot>('get_snapshot'),
+  downloadUpdate: () => call<Snapshot>('download_update'),
+  restartForUpdate: () => call<Snapshot>('restart_for_update'),
   setVpn: (enabled: boolean) => call<Snapshot>('set_vpn', { enabled }),
   setSelection: (selection: Selection) => call<Snapshot>('set_selection', { selection }),
   setTimeoutNotifications: (enabled: boolean) => call<Snapshot>('set_timeout_notifications', { enabled }),

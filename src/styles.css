@@ -694,6 +694,20 @@ textarea {
 .timeout-header .icon-button { width: 26px; height: 26px; }
 .timeout-domain { overflow-wrap: anywhere; color: var(--text-soft); }
 .timeout-toast .timeout-domain { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin: 4px 0 11px; }
+.update-notice .panel-heading { align-items: center; overflow-wrap: anywhere; }
+.update-toast.panel {
+  position: fixed;
+  width: 444px;
+  bottom: var(--gutter);
+  right: var(--gutter);
+  z-index: 60;
+  max-width: calc(100vw - 2 * var(--gutter));
+  padding: 12px 10px 12px 14px;
+  background: var(--panel-raised);
+  border-color: var(--border-strong);
+  border-left: 3px solid var(--accent);
+}
+.update-toast .panel-heading-actions { gap: 4px; }
 
 /* Dashboard */
 .dashboard-grid {

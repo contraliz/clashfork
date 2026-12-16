@@ -16,13 +16,16 @@ const app = path.join(bundle, 'macos', 'Clashfork.app');
 const outputDirectory = path.join(bundle, 'dmg');
 const output = path.join(outputDirectory, `Clashfork_${version}_universal.dmg`);
 
-function run(command, args) {
-  const result = spawnSync(command, args, { stdio: 'inherit' });
+function run(command, args, env = process.env) {
+  const result = spawnSync(command, args, { stdio: 'inherit', env });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`${command} failed with exit code ${result.status}`);
 }
 
 await mkdir(outputDirectory, { recursive: true });
+// The updater exchanges the application bundle itself. Preserve bundle modes and symlinks.
+run('/usr/bin/tar', ['-czf', path.join(outputDirectory, `Clashfork_${version}_universal.app.tar.gz`),
+  '-C', path.dirname(app), 'Clashfork.app'], { ...process.env, COPYFILE_DISABLE: '1' });
 const staging = await mkdtemp(path.join(tmpdir(), 'clashfork-dmg-'));
 try {
   await cp(app, path.join(staging, 'Clashfork.app'), { recursive: true, verbatimSymlinks: true });

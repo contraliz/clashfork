@@ -24,6 +24,7 @@ mod store;
 mod subscription;
 mod timeouts;
 mod tray;
+mod updates;
 
 use tauri::Manager;
 
@@ -33,6 +34,7 @@ pub fn run() {
         return;
     }
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let runtime = runtime::AppRuntime::new(app.handle().clone())?;
             app.manage(runtime.clone());
@@ -45,6 +47,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
+            updates::download_update,
+            updates::restart_for_update,
             commands::set_vpn,
             commands::set_selection,
             commands::set_sniffing,

@@ -1,14 +1,17 @@
 import { useState } from 'react'
 import { api } from '../api'
+import { UpdateNotice } from '../components/UpdateNotice'
 import { Button, PageHeader, Panel, PanelHeading, Toggle } from '../components/ui'
 import type { Snapshot } from '../types'
 
 export function SettingsPage({
   snapshot,
+  showUpdate,
   onSnapshot,
   onError,
 }: {
   snapshot: Snapshot
+  showUpdate: boolean
   onSnapshot: (snapshot: Snapshot) => void
   onError: (error: unknown) => void
 }) {
@@ -29,6 +32,9 @@ export function SettingsPage({
   return (
     <div className="settings-page">
       <PageHeader title="Settings" />
+      {showUpdate && runtime.availableUpdate && (
+        <UpdateNotice update={runtime.availableUpdate} onSnapshot={onSnapshot} onError={onError} />
+      )}
 
       <Panel aria-labelledby="settings-routing-heading">
         <PanelHeading

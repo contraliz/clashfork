@@ -111,6 +111,7 @@ jobs:
           name: Clashfork-macOS-universal
           path: |
             target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            target/universal-apple-darwin/release/bundle/dmg/*.app.tar.gz
             docs/macos.md
           if-no-files-found: error
           retention-days: 14

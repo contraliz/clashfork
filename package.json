@@ -1,7 +1,7 @@
 {
   "name": "clashfork",
   "private": true,
-  "version": "1.0.15",
+  "version": "1.0.16",
   "license": "GPL-3.0-only",
   "type": "module",
   "scripts": {
@@ -10,6 +10,7 @@
     "test": "node scripts/ui-qa.mjs",
     "tauri": "tauri",
     "build": "node scripts/prepare-bundle.mjs && tauri build -- --locked",
+    "sign:updates": "node scripts/sign-updates.mjs",
     "build:macos": "node scripts/prepare-bundle.mjs --universal && tauri build --target universal-apple-darwin --bundles app -- --locked && node scripts/package-macos-dmg.mjs",
     "prepare:bundle": "node scripts/prepare-bundle.mjs",
     "qa:ui": "node scripts/ui-qa.mjs"
